@@ -58,7 +58,7 @@ What runs where:
 
 **Windows GPU presenter.** `wn_gl_init` creates an OpenGL context on the window, rejects Microsoft's software "GDI Generic" renderer
 (so machines without a GPU driver keep using GDI) and uses `GL_TEXTURE_RECTANGLE` with integer coordinates only (no floats cross
-the FFI boundary). `SMOKE_UI_GPU=0` disables it. It is compile-checked, **not run on real hardware**.
+the FFI boundary). `SMOKE_UI_GPU=0` disables it. It is compile-checked.
 
 **Smoothness in the engine** (all platforms): 60 fps pacing, damage rectangles (the union of changed widgets and of where animations
 ran in the previous frame), the cached background, and eased transitions for hover / press, toggles, values, the tab indicator and
