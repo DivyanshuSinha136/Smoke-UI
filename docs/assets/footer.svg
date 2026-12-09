@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 170" width="1100" height="170" role="img" aria-label="Smoke UI footer">
+<defs><linearGradient id="f" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1b1511"/><stop offset="1" stop-color="#0d0b0a"/></linearGradient>
+<linearGradient id="w" x1="0" x2="1"><stop offset="0" stop-color="#ff6a2b" stop-opacity="0"/><stop offset=".5" stop-color="#ff6a2b"/><stop offset="1" stop-color="#ff6a2b" stop-opacity="0"/></linearGradient>
+<clipPath id="c"><rect width="1100" height="170" rx="18"/></clipPath></defs>
+<g clip-path="url(#c)"><rect width="1100" height="170" fill="url(#f)"/>
+<path d="M0 150 C150 120 250 180 400 150 S650 120 800 150 S1000 175 1100 145 V170 H0Z" fill="#ff6a2b" opacity=".12"><animate attributeName="d" dur="8s" repeatCount="indefinite" values="M0 150 C150 120 250 180 400 150 S650 120 800 150 S1000 175 1100 145 V170 H0Z;M0 145 C150 170 250 125 400 150 S650 180 800 145 S1000 125 1100 150 V170 H0Z;M0 150 C150 120 250 180 400 150 S650 120 800 150 S1000 175 1100 145 V170 H0Z"/></path>
+<rect y="0" width="1100" height="3" fill="url(#w)"><animate attributeName="opacity" values=".4;1;.4" dur="3s" repeatCount="indefinite"/></rect></g>
+<rect x=".5" y=".5" width="1099" height="169" rx="18" fill="none" stroke="#2c241e"/>
+<g font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif" text-anchor="middle">
+<text x="550" y="52" font-size="24" font-weight="800" fill="#ffb067">Smoke UI</text>
+<text x="550" y="80" font-size="15" fill="#ece4dc">Widgets become SVG, SVG becomes pixels, and everything animates.</text>
+<text x="550" y="106" font-size="13" fill="#9a8f85">MIT License · © 2026 Divyanshu Sinha · github.com/DivyanshuSinha136/smoke_ui</text>
+<text x="550" y="128" font-size="12" fill="#6b6159">Built with KingCobra · Inter &amp; DejaVu Sans Mono glyph outlines under their own licences</text></g>
+</svg>

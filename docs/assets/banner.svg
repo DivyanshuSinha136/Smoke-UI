@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 320" width="1100" height="320" role="img" aria-label="Smoke UI banner">
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1d1713"/><stop offset="1" stop-color="#0d0b0a"/></linearGradient>
+<linearGradient id="sm" x1="0" y1="1" x2="0" y2="0"><stop offset="0" stop-color="#ff6a2b"/><stop offset="1" stop-color="#d9cfc5" stop-opacity="0"/></linearGradient>
+<linearGradient id="tt" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ece4dc"/><stop offset=".55" stop-color="#ffb067"/><stop offset="1" stop-color="#ff6a2b"/></linearGradient>
+<filter id="bl" x="-50%" y="-10%" width="200%" height="120%"><feGaussianBlur stdDeviation="9"/></filter>
+<clipPath id="c"><rect width="1100" height="320" rx="18"/></clipPath>
+</defs>
+<g clip-path="url(#c)">
+<rect width="1100" height="320" fill="url(#bg)"/>
+<g opacity="0.34"><path d="M120 330 C80 270 160 230 120 170 S150 80 110 20" fill="none" stroke="url(#sm)" stroke-width="26" stroke-linecap="round" filter="url(#bl)">
+<animateTransform attributeName="transform" type="translate" values="0 40;-18 -30;0 40" dur="9s" repeatCount="indefinite"/>
+<animate attributeName="opacity" values="0.2;1;0.2" dur="9s" repeatCount="indefinite"/></path></g><g opacity="0.26"><path d="M300 330 C260 270 340 230 300 170 S330 80 290 20" fill="none" stroke="url(#sm)" stroke-width="33.800000000000004" stroke-linecap="round" filter="url(#bl)">
+<animateTransform attributeName="transform" type="translate" values="0 40;18 -30;0 40" dur="12s" repeatCount="indefinite"/>
+<animate attributeName="opacity" values="0.2;1;0.2" dur="12s" repeatCount="indefinite"/></path></g><g opacity="0.36"><path d="M520 330 C480 270 560 230 520 170 S550 80 510 20" fill="none" stroke="url(#sm)" stroke-width="23.400000000000002" stroke-linecap="round" filter="url(#bl)">
+<animateTransform attributeName="transform" type="translate" values="0 40;-18 -30;0 40" dur="10s" repeatCount="indefinite"/>
+<animate attributeName="opacity" values="0.2;1;0.2" dur="10s" repeatCount="indefinite"/></path></g><g opacity="0.26"><path d="M700 330 C660 270 740 230 700 170 S730 80 690 20" fill="none" stroke="url(#sm)" stroke-width="31.2" stroke-linecap="round" filter="url(#bl)">
+<animateTransform attributeName="transform" type="translate" values="0 40;18 -30;0 40" dur="14s" repeatCount="indefinite"/>
+<animate attributeName="opacity" values="0.2;1;0.2" dur="14s" repeatCount="indefinite"/></path></g><g opacity="0.32"><path d="M880 330 C840 270 920 230 880 170 S910 80 870 20" fill="none" stroke="url(#sm)" stroke-width="26" stroke-linecap="round" filter="url(#bl)">
+<animateTransform attributeName="transform" type="translate" values="0 40;-18 -30;0 40" dur="11s" repeatCount="indefinite"/>
+<animate attributeName="opacity" values="0.2;1;0.2" dur="11s" repeatCount="indefinite"/></path></g><g opacity="0.22"><path d="M1010 330 C970 270 1050 230 1010 170 S1040 80 1000 20" fill="none" stroke="url(#sm)" stroke-width="36.4" stroke-linecap="round" filter="url(#bl)">
+<animateTransform attributeName="transform" type="translate" values="0 40;18 -30;0 40" dur="13s" repeatCount="indefinite"/>
+<animate attributeName="opacity" values="0.2;1;0.2" dur="13s" repeatCount="indefinite"/></path></g><circle cx="160" cy="290" r="2.2" fill="#ffb067"><animate attributeName="cy" values="290;80" dur="5s" begin="0s" repeatCount="indefinite"/><animate attributeName="opacity" values="0;1;0" dur="5s" begin="0s" repeatCount="indefinite"/><animate attributeName="cx" values="160;182;148" dur="5s" begin="0s" repeatCount="indefinite"/></circle><circle cx="260" cy="300" r="2.2" fill="#ffb067"><animate attributeName="cy" values="300;90" dur="6s" begin="1s" repeatCount="indefinite"/><animate attributeName="opacity" values="0;1;0" dur="6s" begin="1s" repeatCount="indefinite"/><animate attributeName="cx" values="260;282;248" dur="6s" begin="1s" repeatCount="indefinite"/></circle><circle cx="420" cy="310" r="2.2" fill="#ffb067"><animate attributeName="cy" values="310;100" dur="4.5s" begin="2s" repeatCount="indefinite"/><animate attributeName="opacity" values="0;1;0" dur="4.5s" begin="2s" repeatCount="indefinite"/><animate attributeName="cx" values="420;442;408" dur="4.5s" begin="2s" repeatCount="indefinite"/></circle><circle cx="610" cy="295" r="2.2" fill="#ffb067"><animate attributeName="cy" values="295;85" dur="5.5s" begin="0.5s" repeatCount="indefinite"/><animate attributeName="opacity" values="0;1;0" dur="5.5s" begin="0.5s" repeatCount="indefinite"/><animate attributeName="cx" values="610;632;598" dur="5.5s" begin="0.5s" repeatCount="indefinite"/></circle><circle cx="770" cy="305" r="2.2" fill="#ffb067"><animate attributeName="cy" values="305;95" dur="6.5s" begin="1.5s" repeatCount="indefinite"/><animate attributeName="opacity" values="0;1;0" dur="6.5s" begin="1.5s" repeatCount="indefinite"/><animate attributeName="cx" values="770;792;758" dur="6.5s" begin="1.5s" repeatCount="indefinite"/></circle><circle cx="930" cy="290" r="2.2" fill="#ffb067"><animate attributeName="cy" values="290;80" dur="5s" begin="2.5s" repeatCount="indefinite"/><animate attributeName="opacity" values="0;1;0" dur="5s" begin="2.5s" repeatCount="indefinite"/><animate attributeName="cx" values="930;952;918" dur="5s" begin="2.5s" repeatCount="indefinite"/></circle><circle cx="1040" cy="300" r="2.2" fill="#ffb067"><animate attributeName="cy" values="300;90" dur="4s" begin="0.7s" repeatCount="indefinite"/><animate attributeName="opacity" values="0;1;0" dur="4s" begin="0.7s" repeatCount="indefinite"/><animate attributeName="cx" values="1040;1062;1028" dur="4s" begin="0.7s" repeatCount="indefinite"/></circle><circle cx="80" cy="300" r="2.2" fill="#ffb067"><animate attributeName="cy" values="300;90" dur="7s" begin="3s" repeatCount="indefinite"/><animate attributeName="opacity" values="0;1;0" dur="7s" begin="3s" repeatCount="indefinite"/><animate attributeName="cx" values="80;102;68" dur="7s" begin="3s" repeatCount="indefinite"/></circle>
+<rect y="316" width="1100" height="4" fill="#ff6a2b"><animate attributeName="opacity" values=".4;1;.4" dur="3s" repeatCount="indefinite"/></rect>
+</g>
+<rect x=".5" y=".5" width="1099" height="319" rx="18" fill="none" stroke="#2c241e"/>
+<g transform="translate(70 70)">
+<rect width="64" height="64" rx="16" fill="#241c17" stroke="#ff6a2b" stroke-opacity=".5"/>
+<path d="M18 40c0-8 8-6 8-13s-6-8-3-13c-9 3-12 11-8 17-6 2-5 12 3 14h22c8-2 9-12 2-15 2-4 0-9-5-11 2 5-3 8-4 12-1 4-6 6-10 4" fill="none" stroke="#ffb067" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><animate attributeName="stroke-dasharray" values="0 200;200 0" dur="2.4s" fill="freeze"/></path>
+</g>
+<text x="156" y="128" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif" font-size="76" font-weight="800" fill="url(#tt)" letter-spacing="-2">Smoke UI
+<animate attributeName="opacity" values="0;1" dur="1.2s" fill="freeze"/></text>
+<text x="72" y="190" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif" font-size="25" fill="#ece4dc" font-weight="600">Modern GUI applications in KingCobra</text>
+<text x="72" y="228" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif" font-size="17" fill="#9a8f85">Native windows · SVG scene graph · SMIL animation · GPU renderer with CPU fallback</text>
+<g font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14" font-weight="700">
+<g transform="translate(72 258)"><rect width="84" height="30" rx="15" fill="#2a211b" stroke="#ff6a2b" stroke-opacity=".6"/><text x="42" y="20" text-anchor="middle" fill="#ffb067">v1.3.0</text></g>
+<g transform="translate(166 258)"><rect width="84" height="30" rx="15" fill="#2a211b" stroke="#4a3d33"/><text x="42" y="20" text-anchor="middle" fill="#ece4dc">MIT</text></g>
+<g transform="translate(260 258)"><rect width="150" height="30" rx="15" fill="#2a211b" stroke="#4a3d33"/><text x="75" y="20" text-anchor="middle" fill="#ece4dc">kcs 2.7 required</text></g>
+</g>
+</svg>
