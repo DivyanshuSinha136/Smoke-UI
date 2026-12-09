@@ -1,0 +1,39 @@
+// smoke_ui.kc -- Smoke UI: modern GUI applications in KingCobra, rendered from SVG (with SMIL animations).
+//
+//     import "smoke_ui.kc";
+//
+//     fn main() -> int {
+//         ui_init("Hello", 480, 320);
+//         ui_heading("Hello, Smoke UI");
+//         ui_button("Click me");
+//         ui_run();
+//         return 0;
+//     }
+//
+// Author: Divyanshu Sinha <divyanshu.sinha631@gmail.com>   https://github.com/DivyanshuSinha136   MIT licence
+
+import "core/sb.kc";
+import "core/color.kc";
+import "core/font_data.kc";
+import "core/icon_data.kc";
+import "core/gfx.kc";
+import "core/raster.kc";
+import "core/text.kc";
+import "core/theme.kc";
+import "core/sys.kc";
+import "core/png.kc";
+import "core/anim.kc";
+import "core/icons.kc";
+import "core/svgdoc.kc";
+import "ui/widget.kc";
+import "ui/layout.kc";
+import "ui/render.kc";
+import "ui/scene.kc";
+import "gpu/glr.kc";
+import "gpu/egl.kc";
+import "gpu/wgl.kc";
+import "app/x11.kc";
+import "app/win32.kc";
+import "app/edit.kc";
+import "app/window.kc";
+import "app/app.kc";

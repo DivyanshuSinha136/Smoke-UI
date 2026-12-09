@@ -1,0 +1,21 @@
+# Smoke UI -- modern GUI applications in KingCobra, rendered from SVG.  `kcs help project` lists every key.
+[package]
+name = "smoke_ui"
+version = "1.3.0"
+entry = "examples/gallery.kc"
+kind = "exe"
+description = "Modern GUI applications in KingCobra: SVG scene graph + SMIL animations, GPU (OpenGL) renderer with automatic CPU fallback, native windows on Linux (X11) and Windows."
+authors = ["Divyanshu Sinha <divyanshu.sinha631@gmail.com>"]
+license = "MIT"
+repository = "github.com/DivyanshuSinha136/smoke_ui"
+
+[build]
+warnings = ["all"]
+
+[profile.debug]
+opt = 1
+symbols = true
+
+[profile.release]
+opt = 1
+symbols = false
