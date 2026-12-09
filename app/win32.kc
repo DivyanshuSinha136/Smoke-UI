@@ -1,0 +1,444 @@
+// app/win32.kc -- Windows window backend: user32 / gdi32 through extern fn. No window procedure callback is
+// needed: the class uses DefWindowProcA and this file pulls messages from the queue itself (PeekMessage),
+// translating them into Smoke UI events. Presentation is StretchDIBits of the software framebuffer.
+// NOTE: written against the Win32 documentation and compile-checked with --target=windows; it has not been
+// run on a real Windows machine yet (see docs/PLATFORMS.md).
+
+#ifdef __WINDOWS__
+extern fn GetModuleHandleA(name: *u8) -> int from "kernel32.dll";
+extern fn GetProcAddress(h: int, name: *u8) -> int from "kernel32.dll";
+extern fn RegisterClassExA(wc: *u8) -> int from "user32.dll";
+extern fn CreateWindowExA(ex: int, cls: *u8, title: *u8, style: int, x: int, y: int, w: int, h: int, parent: int, menu: int, inst: int, param: int) -> int from "user32.dll";
+extern fn ShowWindow(h: int, cmd: int) -> int from "user32.dll";
+extern fn PeekMessageA(msg: *u8, h: int, lo: int, hi: int, remove: int) -> int from "user32.dll";
+extern fn TranslateMessage(msg: *u8) -> int from "user32.dll";
+extern fn DispatchMessageA(msg: *u8) -> int from "user32.dll";
+extern fn MsgWaitForMultipleObjects(n: int, handles: int, all: int, ms: int, mask: int) -> int from "user32.dll";
+extern fn GetClientRect(h: int, rc: *u8) -> int from "user32.dll";
+extern fn AdjustWindowRect(rc: *u8, style: int, menu: int) -> int from "user32.dll";
+extern fn GetDC(h: int) -> int from "user32.dll";
+extern fn ReleaseDC(h: int, dc: int) -> int from "user32.dll";
+extern fn LoadCursorA(inst: int, id: int) -> int from "user32.dll";
+extern fn SetWindowTextA(h: int, t: *u8) -> int from "user32.dll";
+extern fn SendMessageA(h: int, msg: int, w: int, l: int) -> int from "user32.dll";
+extern fn GetKeyState(vk: int) -> int from "user32.dll";
+extern fn CreateIcon(inst: int, w: int, h: int, planes: int, bpp: int, andbits: *u8, xorbits: *u8) -> int from "user32.dll";
+extern fn ChoosePixelFormat(dc: int, pfd: *u8) -> int from "gdi32.dll";
+extern fn SetPixelFormat(dc: int, fmt: int, pfd: *u8) -> int from "gdi32.dll";
+extern fn SwapBuffers(dc: int) -> int from "gdi32.dll";
+extern fn wglCreateContext(dc: int) -> int from "opengl32.dll";
+extern fn wglMakeCurrent(dc: int, rc: int) -> int from "opengl32.dll";
+extern fn wglDeleteContext(rc: int) -> int from "opengl32.dll";
+extern fn glGetString(name: int) -> *u8 from "opengl32.dll";
+extern fn glGenTextures(n: int, ids: *int) -> int from "opengl32.dll";
+extern fn glDeleteTextures(n: int, ids: *int) -> int from "opengl32.dll";
+extern fn glBindTexture(target: int, id: int) -> int from "opengl32.dll";
+extern fn glTexParameteri(target: int, pname: int, param: int) -> int from "opengl32.dll";
+extern fn glTexImage2D(target: int, level: int, internal: int, w: int, h: int, border: int, format: int, type: int, pixels: *u8) -> int from "opengl32.dll";
+extern fn glTexSubImage2D(target: int, level: int, x: int, y: int, w: int, h: int, format: int, type: int, pixels: *u8) -> int from "opengl32.dll";
+extern fn glPixelStorei(pname: int, param: int) -> int from "opengl32.dll";
+extern fn glViewport(x: int, y: int, w: int, h: int) -> int from "opengl32.dll";
+extern fn glEnable(cap: int) -> int from "opengl32.dll";
+extern fn glBegin(mode: int) -> int from "opengl32.dll";
+extern fn glEnd() -> int from "opengl32.dll";
+extern fn glTexCoord2i(s: int, t: int) -> int from "opengl32.dll";
+extern fn glVertex2i(x: int, y: int) -> int from "opengl32.dll";
+extern fn DwmFlush() -> int from "dwmapi.dll";
+extern fn SetCursor(c: int) -> int from "user32.dll";
+extern fn SetCapture(h: int) -> int from "user32.dll";
+extern fn ReleaseCapture() -> int from "user32.dll";
+extern fn GetCursorPos(pt: *u8) -> int from "user32.dll";
+extern fn GetWindowRect(h: int, rc: *u8) -> int from "user32.dll";
+extern fn SetWindowPos(h: int, after: int, x: int, y: int, w: int, ht: int, flags: int) -> int from "user32.dll";
+extern fn SetWindowRgn(h: int, rgn: int, redraw: int) -> int from "user32.dll";
+extern fn SystemParametersInfoA(action: int, p1: int, p2: *u8, flags: int) -> int from "user32.dll";
+extern fn GetWindowLongPtrA(h: int, idx: int) -> int from "user32.dll";
+extern fn SetWindowLongPtrA(h: int, idx: int, v: int) -> int from "user32.dll";
+extern fn SetLayeredWindowAttributes(h: int, key: int, alpha: int, flags: int) -> int from "user32.dll";
+extern fn UpdateLayeredWindow(h: int, dst: int, pdst: *u8, psize: *u8, src: int, psrc: *u8, key: int, blend: *u8, flags: int) -> int from "user32.dll";
+extern fn CreateCompatibleDC(dc: int) -> int from "gdi32.dll";
+extern fn CreateDIBSection(dc: int, bmi: *u8, usage: int, bits: *int, section: int, offset: int) -> int from "gdi32.dll";
+extern fn SelectObject(dc: int, obj: int) -> int from "gdi32.dll";
+extern fn DeleteObject(obj: int) -> int from "gdi32.dll";
+extern fn DeleteDC(dc: int) -> int from "gdi32.dll";
+extern fn CreateRoundRectRgn(l: int, t: int, r: int, b: int, w: int, h: int) -> int from "gdi32.dll";
+extern fn StretchDIBits(dc: int, dx: int, dy: int, dw: int, dh: int, sx: int, sy: int, sw: int, sh: int, bits: *u8, bmi: *u8, usage: int, rop: int) -> int from "gdi32.dll";
+
+var wn_hwnd: int;
+var wn_hinst: int;
+var wn_surr: int;
+var wn_dc: int;
+var wn_rc: int;          // OpenGL context (0 = presenting with GDI)
+var wn_tex: int;
+var wn_tw: int; var wn_th: int;
+var wn_gpu_name: *u8;
+var wn_gdi_name: *u8;
+var wn_layered: int;      // per-pixel alpha window (UpdateLayeredWindow, premultiplied ARGB DIB section)
+var wn_memdc: int;
+var wn_dib: int;
+var wn_old: int;
+var wn_dibbits: *u32;
+var wn_alpha: int = 255;
+var wn_man: int;          // manual drag / resize: 0 none, 1 move, 2 resize
+var wn_man_edge: int;
+var wn_man_rx: int; var wn_man_ry: int;
+var wn_man_l: int; var wn_man_t: int; var wn_man_w: int; var wn_man_h: int;
+var wn_rest_l: int; var wn_rest_t: int; var wn_rest_w: int; var wn_rest_h: int; var wn_rest_ok: int;
+
+/// framebuffer memory: a DIB section for per-pixel-alpha windows (the system reads it directly), the heap otherwise
+fn be_fb_alloc(w: int, h: int) -> *u32 {
+    if (wn_layered != 0 && wn_hwnd != 0) {
+        var bmi: u8[44];
+        memset(&bmi[0], 0, 44);
+        p32w(&bmi[0], 0, 40); p32w(&bmi[0], 4, w); p32w(&bmi[0], 8, 0 - h);
+        bmi[12] = 1; bmi[14] = 32;
+        if (wn_memdc == 0) { wn_memdc = CreateCompatibleDC(0); }
+        var bits = 0;
+        let bm = CreateDIBSection(wn_memdc, &bmi[0], 0, &bits, 0, 0);
+        if (bm != 0 && bits != 0) {
+            if (wn_dib != 0) { SelectObject(wn_memdc, wn_old); DeleteObject(wn_dib); }
+            wn_old = SelectObject(wn_memdc, bm);
+            wn_dib = bm;
+            wn_dibbits = bits as *u32;
+            return wn_dibbits;
+        }
+    }
+    return alloc(w * h * 4 + 16) as *u32;
+}
+fn be_fb_free(p: *u32) { if (p != null && p != wn_dibbits) { free(p); } }
+
+/// OpenGL presenter: the software-rendered frame is uploaded as a rectangle texture and drawn as one quad by the
+/// GPU (vsync'd through DwmFlush). Skipped when the driver is Microsoft's software GDI renderer or SMOKE_UI_GPU=0.
+fn wn_gl_init() {
+    let env = su_getenv("SMOKE_UI_GPU");
+    if (env != null && env[0] == '0') { return; }
+    var pfd: u8[40];
+    memset(&pfd[0], 0, 40);
+    pfd[0] = 40; pfd[2] = 1;                     // nSize, nVersion
+    pfd[4] = 0x25;                               // PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER
+    pfd[8] = 0; pfd[9] = 32;                     // RGBA, 32 colour bits
+    let fmt = ChoosePixelFormat(wn_dc, &pfd[0]);
+    if (fmt == 0) { return; }
+    if (SetPixelFormat(wn_dc, fmt, &pfd[0]) == 0) { return; }
+    let rc = wglCreateContext(wn_dc);
+    if (rc == 0) { return; }
+    if (wglMakeCurrent(wn_dc, rc) == 0) { wglDeleteContext(rc); return; }
+    let name = glGetString(0x1F01);              // GL_RENDERER
+    if (name == null || su_starts(name, "GDI Generic")) { wglMakeCurrent(0, 0); wglDeleteContext(rc); return; }
+    wn_gpu_name = su_str_dup(name);
+    var ids: int[1];
+    glGenTextures(1, &ids[0]);
+    wn_tex = ids[0];
+    wn_rc = rc;
+    wn_tw = 0; wn_th = 0;
+}
+
+fn wn_gl_present(x: int, y: int, w: int, h: int) {
+    glBindTexture(0x84F5, wn_tex);
+    glPixelStorei(0x0CF2, gfx_w);                 // GL_UNPACK_ROW_LENGTH
+    if (wn_tw != gfx_w || wn_th != gfx_h) {
+        glTexParameteri(0x84F5, 0x2801, 0x2600);  // MIN_FILTER NEAREST: texels map 1:1 to pixels
+        glTexParameteri(0x84F5, 0x2800, 0x2600);
+        glTexParameteri(0x84F5, 0x2802, 0x812F);
+        glTexParameteri(0x84F5, 0x2803, 0x812F);
+        glTexImage2D(0x84F5, 0, 0x1908, gfx_w, gfx_h, 0, 0x80E1, 0x1401, gfx_px as *u8);
+        wn_tw = gfx_w; wn_th = gfx_h;
+    } else {
+        glTexSubImage2D(0x84F5, 0, x, y, w, h, 0x80E1, 0x1401, (gfx_px as *u8) + (y * gfx_w + x) * 4);
+    }
+    glViewport(0, 0, gfx_w, gfx_h);
+    glEnable(0x84F5);
+    glBegin(7);                                   // GL_QUADS
+    glTexCoord2i(0, 0); glVertex2i(-1, 1);
+    glTexCoord2i(gfx_w, 0); glVertex2i(1, 1);
+    glTexCoord2i(gfx_w, gfx_h); glVertex2i(1, -1);
+    glTexCoord2i(0, gfx_h); glVertex2i(-1, -1);
+    glEnd();
+    SwapBuffers(wn_dc);
+    DwmFlush();
+}
+
+fn wn_sx16(v: int) -> int { let w = v & 0xFFFF; return w >= 32768 ? w - 65536 : w; }
+
+fn be_title(t: *u8) { if (wn_hwnd != 0) { SetWindowTextA(wn_hwnd, t); } }
+
+fn be_open(w: int, h: int, title: *u8) -> bool {
+    wn_hinst = GetModuleHandleA(null);
+    let user32 = GetModuleHandleA("user32.dll");
+    let defproc = GetProcAddress(user32, "DefWindowProcA");
+    var wc: u8[80];
+    memset(&wc[0], 0, 80);
+    p32w(&wc[0], 0, 80); p32w(&wc[0], 4, 0x23);          // CS_HREDRAW | CS_VREDRAW | CS_OWNDC
+    p64w(&wc[0], 8, defproc);
+    p64w(&wc[0], 24, wn_hinst);
+    p64w(&wc[0], 40, LoadCursorA(0, 32512));
+    p64w(&wc[0], 64, (&"SmokeUIWindow"[0]) as int);
+    RegisterClassExA(&wc[0]);
+    var rc: u8[16];
+    memset(&rc[0], 0, 16);
+    p32w(&rc[0], 8, w); p32w(&rc[0], 12, h);
+    var style = 0x00CF0000;                       // WS_OVERLAPPEDWINDOW
+    var exstyle = 0;
+    if (g_frameless != 0) { style = 0x80000000 | 0x80000 | 0x20000 | 0x10000; }       // WS_POPUP | SYSMENU | MINIMIZEBOX | MAXIMIZEBOX
+    if (g_transparent != 0) { exstyle = 0x80000; wn_layered = 1; }                    // WS_EX_LAYERED
+    AdjustWindowRect(&rc[0], style, 0);
+    let ww = wn_i32(&rc[0], 8) - wn_i32(&rc[0], 0);
+    let wh = wn_i32(&rc[0], 12) - wn_i32(&rc[0], 4);
+    wn_hwnd = CreateWindowExA(exstyle, "SmokeUIWindow", title, style, 0x80000000, 0x80000000, ww, wh, 0, 0, wn_hinst, 0);
+    if (wn_hwnd == 0) { return false; }
+    ShowWindow(wn_hwnd, 5);
+    wn_dc = GetDC(wn_hwnd);
+    if (wn_layered == 0) { wn_gl_init(); } else { gfx_alpha = 1; }
+    g_win_open = 1;
+    // icon (best effort)
+    let xb = alloc(4096 * 4) as *u8;
+    let ab = alloc(512) as *u8;
+    memset(ab, 0, 512);
+    for (i in 0..4096) { p32w(xb, i * 4, su_icon64[i]); }
+    let ic = CreateIcon(wn_hinst, 64, 64, 1, 32, ab, xb);
+    if (ic != 0) { SendMessageA(wn_hwnd, 0x80, 1, ic); SendMessageA(wn_hwnd, 0x80, 0, ic); }
+    free(xb); free(ab);
+    return true;
+}
+
+fn p32w(b: *u8, o: int, v: int) { for (i in 0..4) { b[o + i] = ((v >> (i * 8)) & 255) as u8; } }
+fn p64w(b: *u8, o: int, v: int) { for (i in 0..8) { b[o + i] = ((v >> (i * 8)) & 255) as u8; } }
+fn wn_i32(b: *u8, o: int) -> int {
+    var v = (b[o] as int) | ((b[o + 1] as int) << 8) | ((b[o + 2] as int) << 16) | ((b[o + 3] as int) << 24);
+    if (v >= 0x80000000) { v = v - 0x100000000; }
+    return v;
+}
+
+fn be_present_rect(rx: int, ry: int, rw: int, rh: int) {
+    if (wn_hwnd == 0) { return; }
+    if (gpu_on != 0) { glr_present(); return; }
+    let x0 = su_max(0, rx); let y0 = su_max(0, ry);
+    let x1 = su_min(gfx_w, rx + rw); let y1 = su_min(gfx_h, ry + rh);
+    if (x1 <= x0 || y1 <= y0) { return; }
+    if (wn_layered != 0 && wn_dibbits != null) {
+        var size: u8[8]; var src: u8[8]; var bl: u8[4];
+        p32w(&size[0], 0, gfx_w); p32w(&size[0], 4, gfx_h); p32w(&src[0], 0, 0); p32w(&src[0], 4, 0);
+        bl[0] = 0; bl[1] = 0; bl[2] = wn_alpha as u8; bl[3] = 1;            // AC_SRC_OVER, SourceConstantAlpha, AC_SRC_ALPHA
+        UpdateLayeredWindow(wn_hwnd, 0, null, &size[0], wn_memdc, &src[0], 0, &bl[0], 2);
+        return;
+    }
+    if (wn_rc != 0) { wn_gl_present(x0, y0, x1 - x0, y1 - y0); return; }
+    var bmi: u8[44];
+    memset(&bmi[0], 0, 44);
+    p32w(&bmi[0], 0, 40); p32w(&bmi[0], 4, gfx_w); p32w(&bmi[0], 8, 0 - gfx_h);
+    bmi[12] = 1; bmi[14] = 32;
+    StretchDIBits(wn_dc, x0, y0, x1 - x0, y1 - y0, x0, y0, x1 - x0, y1 - y0, gfx_px as *u8, &bmi[0], 0, 0x00CC0020);
+}
+
+fn be_present() { be_present_rect(0, 0, gfx_w, gfx_h); }
+
+fn be_present_name() -> *u8 {
+    if (wn_layered != 0) { return "Win32 layered window (per-pixel alpha)"; }
+    return gpu_on != 0 ? "OpenGL (GPU renderer)" : (wn_rc != 0 ? "OpenGL (GPU) presenter" : "GDI");
+}
+
+fn be_translucent() -> bool { return wn_layered != 0; }
+
+/// the GL_RENDERER string of the GPU in use, or null when presenting with GDI
+fn be_gpu_name() -> *u8 { return wn_gpu_name; }
+
+fn wn_mods() -> int {
+    var m = 0;
+    if ((GetKeyState(0x10) & 0x8000) != 0) { m = m | 1; }
+    if ((GetKeyState(0x11) & 0x8000) != 0) { m = m | 2; }
+    if ((GetKeyState(0x12) & 0x8000) != 0) { m = m | 4; }
+    return m;
+}
+
+fn wn_utf8(out: *u8, cp: int) {
+    if (cp < 128) { out[0] = cp as u8; out[1] = 0; }
+    else if (cp < 2048) { out[0] = (0xC0 | (cp >> 6)) as u8; out[1] = (0x80 | (cp & 63)) as u8; out[2] = 0; }
+    else if (cp < 65536) { out[0] = (0xE0 | (cp >> 12)) as u8; out[1] = (0x80 | ((cp >> 6) & 63)) as u8; out[2] = (0x80 | (cp & 63)) as u8; out[3] = 0; }
+    else { out[0] = (0xF0 | (cp >> 18)) as u8; out[1] = (0x80 | ((cp >> 12) & 63)) as u8; out[2] = (0x80 | ((cp >> 6) & 63)) as u8; out[3] = (0x80 | (cp & 63)) as u8; out[4] = 0; }
+}
+
+fn wn_message(msg: *u8) -> bool {
+    let m = (msg[8] as int) | ((msg[9] as int) << 8);
+    var wp2 = 0; var lp = 0;
+    for (i in 0..8) { wp2 = wp2 | ((msg[16 + i] as int) << (i * 8)); lp = lp | ((msg[24 + i] as int) << (i * 8)); }
+    if (m == 0x200) {
+        if (wn_man != 0) { wn_manual_motion(); return true; }
+        wn_cursor_pos(); ev_move(wn_sx16(lp), wn_sx16(lp >> 16));
+    }
+    else if (m == 0x201) { wn_cursor_pos(); ev_down(wn_sx16(lp), wn_sx16(lp >> 16)); }
+    else if (m == 0x202) {
+        if (wn_man != 0) { wn_man = 0; ReleaseCapture(); }
+        ev_up(wn_sx16(lp), wn_sx16(lp >> 16));
+    }
+    else if (m == 0x20A) { let d = wn_sx16(wp2 >> 16); ev_wheel(d > 0 ? -48 : 48, g_mx, g_my); }
+    else if (m == 0x100 || m == 0x104) {
+        var name: *u8 = "";
+        if (wp2 == 8) { name = "Backspace"; } else if (wp2 == 9) { name = "Tab"; } else if (wp2 == 13) { name = "Enter"; }
+        else if (wp2 == 27) { name = "Escape"; } else if (wp2 == 46) { name = "Delete"; }
+        else if (wp2 == 37) { name = "Left"; } else if (wp2 == 39) { name = "Right"; } else if (wp2 == 38) { name = "Up"; }
+        else if (wp2 == 40) { name = "Down"; } else if (wp2 == 36) { name = "Home"; } else if (wp2 == 35) { name = "End" ; }
+        else if (wp2 == 33) { name = "PageUp"; } else if (wp2 == 34) { name = "PageDown"; }
+        if (name[0] != 0) { var md = wn_mods(); ev_key(name, "", md); return true; }
+    }
+    else if (m == 0x102) {
+        var cp = wp2;
+        if (cp >= 0xD800 && cp < 0xDC00) { wn_surr = cp; return true; }
+        if (cp >= 0xDC00 && cp < 0xE000) { cp = 0x10000 + ((wn_surr - 0xD800) << 10) + (cp - 0xDC00); }
+        if (cp >= 32 && cp != 127) {
+            var t: u8[8];
+            wn_utf8(&t[0], cp);
+            ev_key(cp == 32 ? "Space" : "", &t[0], wn_mods());
+        }
+    }
+    else if (m == 0x112 && (wp2 & 0xFFF0) == 0xF060) { g_quit = 1; return true; }
+    else if (m == 0x10 || m == 0x12) { g_quit = 1; return true; }
+    else if (m == 0x0F) { g_need_draw = 1; }
+    return false;
+}
+
+fn be_poll(timeout: int) {
+    var msg: u8[48];
+    if (timeout > 0) { MsgWaitForMultipleObjects(0, 0, 0, timeout, 0x4FF); }
+    while (PeekMessageA(&msg[0], 0, 0, 0, 1) != 0) {
+        let handled = wn_message(&msg[0]);
+        if (!handled) { TranslateMessage(&msg[0]); DispatchMessageA(&msg[0]); }
+    }
+    // WM_SIZE is sent, not posted: compare the client area instead
+    var rc: u8[16];
+    if (GetClientRect(wn_hwnd, &rc[0]) != 0) { ev_resize(wn_i32(&rc[0], 8), wn_i32(&rc[0], 12)); }
+}
+
+// ---- window chrome: frameless windows, custom controls, opacity, rounded shape, cursors
+
+fn be_set_opacity(pct: int) {
+    wn_alpha = su_clamp(pct, 10, 100) * 255 / 100;
+    if (wn_hwnd == 0) { return; }
+    if (wn_layered != 0) { g_need_draw = 1; return; }          // applied by UpdateLayeredWindow on the next present
+    SetWindowLongPtrA(wn_hwnd, -20, GetWindowLongPtrA(wn_hwnd, -20) | 0x80000);
+    SetLayeredWindowAttributes(wn_hwnd, 0, wn_alpha, 2);
+}
+
+fn be_apply_shape() {
+    if (wn_hwnd == 0 || wn_layered != 0) { return; }
+    let r = su_win_radius();
+    if (g_frameless == 0 || r <= 0) { SetWindowRgn(wn_hwnd, 0, 1); return; }
+    SetWindowRgn(wn_hwnd, CreateRoundRectRgn(0, 0, gfx_w + 1, gfx_h + 1, r * 2, r * 2), 1);
+}
+
+fn be_minimize() { if (wn_hwnd != 0) { ShowWindow(wn_hwnd, 6); } }
+
+fn be_set_maximized(on: bool) {
+    if (wn_hwnd == 0) { return; }
+    if (g_frameless == 0) { ShowWindow(wn_hwnd, on ? 3 : 9); ev_window_state(on ? 1 : 0); return; }
+    // a frameless popup would cover the taskbar if maximized by the system: fill the work area ourselves
+    var rc: u8[16];
+    if (on && wn_rest_ok == 0) {
+        GetWindowRect(wn_hwnd, &rc[0]);
+        wn_rest_l = wn_i32(&rc[0], 0); wn_rest_t = wn_i32(&rc[0], 4); wn_rest_w = wn_i32(&rc[0], 8) - wn_rest_l; wn_rest_h = wn_i32(&rc[0], 12) - wn_rest_t; wn_rest_ok = 1;
+        SystemParametersInfoA(48, 0, &rc[0], 0);                 // SPI_GETWORKAREA
+        SetWindowPos(wn_hwnd, 0, wn_i32(&rc[0], 0), wn_i32(&rc[0], 4), wn_i32(&rc[0], 8) - wn_i32(&rc[0], 0), wn_i32(&rc[0], 12) - wn_i32(&rc[0], 4), 4);
+        ev_window_state(1);
+    } else if (!on && wn_rest_ok != 0) {
+        SetWindowPos(wn_hwnd, 0, wn_rest_l, wn_rest_t, wn_rest_w, wn_rest_h, 4);
+        wn_rest_ok = 0;
+        ev_window_state(0);
+    }
+}
+
+fn wn_cursor_pos() {
+    var pt: u8[8];
+    GetCursorPos(&pt[0]);
+    g_root_x = wn_i32(&pt[0], 0); g_root_y = wn_i32(&pt[0], 4);
+}
+
+fn be_begin_move() {
+    if (wn_hwnd == 0 || g_maximized != 0) { return; }
+    var rc: u8[16];
+    GetWindowRect(wn_hwnd, &rc[0]);
+    wn_cursor_pos();
+    wn_man = 1; wn_man_rx = g_root_x; wn_man_ry = g_root_y;
+    wn_man_l = wn_i32(&rc[0], 0); wn_man_t = wn_i32(&rc[0], 4); wn_man_w = wn_i32(&rc[0], 8) - wn_man_l; wn_man_h = wn_i32(&rc[0], 12) - wn_man_t;
+    SetCapture(wn_hwnd);
+}
+
+fn be_begin_resize(edge: int) {
+    if (wn_hwnd == 0) { return; }
+    be_begin_move();
+    wn_man = 2; wn_man_edge = edge;
+}
+
+fn wn_manual_motion() {
+    wn_cursor_pos();
+    let dx = g_root_x - wn_man_rx; let dy = g_root_y - wn_man_ry;
+    if (wn_man == 1) { SetWindowPos(wn_hwnd, 0, wn_man_l + dx, wn_man_t + dy, 0, 0, 1 | 4); return; }      // SWP_NOSIZE | SWP_NOZORDER
+    var nl = wn_man_l; var nt = wn_man_t; var nw = wn_man_w; var nh = wn_man_h;
+    let e = wn_man_edge;
+    if (e == 3 || e == 2 || e == 4) { nw = wn_man_w + dx; }
+    if (e == 7 || e == 0 || e == 6) { nw = wn_man_w - dx; nl = wn_man_l + dx; }
+    if (e == 5 || e == 4 || e == 6) { nh = wn_man_h + dy; }
+    if (e == 1 || e == 0 || e == 2) { nh = wn_man_h - dy; nt = wn_man_t + dy; }
+    if (nw < 320) { if (nl != wn_man_l) { nl = wn_man_l + wn_man_w - 320; } nw = 320; }
+    if (nh < 240) { if (nt != wn_man_t) { nt = wn_man_t + wn_man_h - 240; } nh = 240; }
+    SetWindowPos(wn_hwnd, 0, nl, nt, nw, nh, 4);
+}
+
+fn be_set_cursor(kind: int) {
+    var id = 32512;
+    if (kind == CUR_HAND) { id = 32649; } else if (kind == CUR_IBEAM) { id = 32513; }
+    else if (kind >= CUR_EDGE) {
+        let e = kind - CUR_EDGE;
+        if (e == 0 || e == 4) { id = 32642; } else if (e == 2 || e == 6) { id = 32643; } else if (e == 1 || e == 5) { id = 32645; } else { id = 32644; }
+    }
+    SetCursor(LoadCursorA(0, id));
+}
+
+fn be_close() {
+    if (wn_rc != 0) { wglMakeCurrent(0, 0); wglDeleteContext(wn_rc); wn_rc = 0; }
+    wn_hwnd = 0;
+}
+
+// ------------------------------------------------------------------ clipboard (CF_UNICODETEXT)
+extern fn OpenClipboard(h: int) -> int from "user32.dll";
+extern fn CloseClipboard() -> int from "user32.dll";
+extern fn EmptyClipboard() -> int from "user32.dll";
+extern fn SetClipboardData(fmt: int, h: int) -> int from "user32.dll";
+extern fn GetClipboardData(fmt: int) -> int from "user32.dll";
+extern fn GlobalAlloc(flags: int, n: int) -> int from "kernel32.dll";
+extern fn GlobalLock(h: int) -> *u8 from "kernel32.dll";
+extern fn GlobalUnlock(h: int) -> int from "kernel32.dll";
+extern fn MultiByteToWideChar(cp: int, flags: int, src: *u8, n: int, dst: *u8, m: int) -> int from "kernel32.dll";
+extern fn WideCharToMultiByte(cp: int, flags: int, src: *u8, n: int, dst: *u8, m: int, def: *u8, used: *u8) -> int from "kernel32.dll";
+
+fn be_clip_set(t: *u8) {
+    if (wn_hwnd == 0 || t == null) { return; }
+    let n = MultiByteToWideChar(65001, 0, t, -1, null, 0);
+    if (n <= 0) { return; }
+    let h = GlobalAlloc(0x42, n * 2);                           // GMEM_MOVEABLE | GMEM_ZEROINIT
+    if (h == 0) { return; }
+    let p = GlobalLock(h);
+    MultiByteToWideChar(65001, 0, t, -1, p, n);
+    GlobalUnlock(h);
+    if (OpenClipboard(wn_hwnd) == 0) { return; }
+    EmptyClipboard();
+    SetClipboardData(13, h);
+    CloseClipboard();
+}
+
+fn be_clip_get() -> *u8 {
+    if (wn_hwnd == 0) { return null; }
+    if (OpenClipboard(wn_hwnd) == 0) { return null; }
+    var out: *u8 = null;
+    let h = GetClipboardData(13);
+    if (h != 0) {
+        let p = GlobalLock(h);
+        if (p != null) {
+            let n = WideCharToMultiByte(65001, 0, p, -1, null, 0, null, null);
+            if (n > 0) { out = alloc(n + 1) as *u8; WideCharToMultiByte(65001, 0, p, -1, out, n, null, null); }
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+    return out;
+}
+
+#endif

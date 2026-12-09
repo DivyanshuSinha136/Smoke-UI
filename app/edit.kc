@@ -1,0 +1,215 @@
+// app/edit.kc -- text editing for the input widgets: selection, clipboard, word movement, multi-line text areas.
+//
+// One model serves ui_input / ui_password (one line) and ui_textarea (soft-wrapped lines, vertical scrolling):
+// the text is a UTF-8 string in w->text, the caret a byte index (w->caret), the selection runs between the anchor
+// (w->sela - 1, 0 = no selection) and the caret.  Keys: Shift+arrows / Home / End extend the selection, Ctrl+A / C / X / V,
+// Ctrl+Left / Right / Backspace / Delete work on words, Up / Down / PageUp / PageDown move between lines of a text area.
+// The mouse places the caret, drags a selection and selects a word on a double click.
+
+var ed_ls: int[512];                // line starts (byte offsets) of the widget being edited / drawn
+var ed_ll: int[512];                // line lengths
+var ed_nl: int;
+var ed_wantx: int = -1;             // x the caret tries to keep while moving up and down
+var g_clip: *u8;                    // the last text copied inside this program (the system clipboard is the primary source)
+var g_seldrag: int;                 // widget whose selection the mouse is dragging
+var g_click_ms: int; var g_click_w: int;
+
+fn ed_multi(w: *W) -> bool { return (w->flags & F_MULTI) != 0; }
+fn ed_secret(w: *W) -> bool { return (w->flags & F_PASSWORD) != 0; }
+
+/// copies text to the clipboard (system clipboard where the platform has one)
+fn ui_clipboard_set(t: *u8) {
+    if (t == null) { return; }
+    if (g_clip != null) { free(g_clip); }
+    g_clip = su_str_dup(t);
+    be_clip_set(g_clip);
+}
+
+/// the clipboard text ("" when empty); valid until the next clipboard call
+fn ui_clipboard_text() -> *u8 {
+    let r = be_clip_get();
+    if (r != null) { if (g_clip != null) { free(g_clip); } g_clip = r; }
+    return g_clip != null ? g_clip : "";
+}
+
+fn ed_layout(w: *W) {
+    if (!ed_multi(w)) { ed_nl = 1; ed_ls[0] = 0; ed_ll[0] = strlen(w->text); return; }
+    ed_nl = text_wrap(w->text, 14, false, w->w - 24, &ed_ls[0], &ed_ll[0], 512);
+}
+
+fn ed_line_of(idx: int) -> int {
+    var r = 0;
+    for (l in 0..ed_nl) { if (ed_ls[l] <= idx) { r = l; } }
+    return r;
+}
+
+fn ed_col_x(w: *W, idx: int, l: int) -> int {
+    let c = su_min(idx - ed_ls[l], ed_ll[l]);
+    if (c <= 0) { return 0; }
+    return text_width_n(w->text + ed_ls[l], c, 14, false);
+}
+
+/// byte index in line l nearest to x (px from the text's left edge)
+fn ed_idx_in_line(w: *W, l: int, x: int) -> int {
+    let n = ed_ll[l];
+    let tmp = alloc(n + 1) as *u8;
+    memcpy(tmp, w->text + ed_ls[l], n);
+    tmp[n] = 0;
+    let i = text_hit(tmp, 14, false, x);
+    free(tmp);
+    return ed_ls[l] + su_min(i, n);
+}
+
+/// byte index under a point (window coordinates) in an input widget
+fn ed_hit(w: *W, x: int, y: int) -> int {
+    ed_layout(w);
+    var l = 0;
+    if (ed_multi(w)) { l = su_clamp((y - (w->y + 9) + w->ed_sc) / 20, 0, ed_nl - 1); }
+    var off = 0;
+    if (!ed_multi(w)) {
+        let cw = text_width_n(w->text, w->caret, 14, false);
+        if (cw > w->w - 28) { off = cw - (w->w - 28); }
+    }
+    return ed_idx_in_line(w, l, x - (w->x + 12) + off);
+}
+
+fn ed_has_sel(w: *W) -> bool { return w->sela != 0 && w->sela - 1 != w->caret && !ed_secret(w); }
+
+fn ed_range(w: *W, a: *int, b: *int) {
+    let p = w->sela - 1;
+    if (p < w->caret) { *a = p; *b = w->caret; } else { *a = w->caret; *b = p; }
+}
+
+fn ed_delete_sel(w: *W) -> bool {
+    if (!ed_has_sel(w)) { w->sela = 0; return false; }
+    var a = 0; var b = 0;
+    ed_range(w, &a, &b);
+    su_input_delete(w, a, b);
+    w->sela = 0;
+    return true;
+}
+
+fn ed_selected_text(w: *W) -> *u8 {
+    var a = 0; var b = 0;
+    ed_range(w, &a, &b);
+    let t = alloc(b - a + 1) as *u8;
+    memcpy(t, w->text + a, b - a);
+    t[b - a] = 0;
+    return t;
+}
+
+fn ed_is_word(c: int) -> bool { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128; }
+
+fn ed_word_prev(w: *W) -> int {
+    var i = w->caret;
+    while (i > 0 && !ed_is_word(w->text[i - 1] as int)) { i--; }
+    while (i > 0 && ed_is_word(w->text[i - 1] as int)) { i--; }
+    return i;
+}
+
+fn ed_word_next(w: *W) -> int {
+    let n = strlen(w->text);
+    var i = w->caret;
+    while (i < n && !ed_is_word(w->text[i] as int)) { i++; }
+    while (i < n && ed_is_word(w->text[i] as int)) { i++; }
+    return i;
+}
+
+fn ed_move(w: *W, to: int, extend: bool) {
+    if (extend && !ed_secret(w)) { if (w->sela == 0) { w->sela = w->caret + 1; } }
+    else { w->sela = 0; }
+    w->caret = to;
+}
+
+fn ed_scroll_fix(w: *W) {
+    if (!ed_multi(w)) { return; }
+    ed_layout(w);
+    let l = ed_line_of(w->caret);
+    let vis = w->h - 18;
+    if (l * 20 < w->ed_sc) { w->ed_sc = l * 20; }
+    if (l * 20 + 20 > w->ed_sc + vis) { w->ed_sc = l * 20 + 20 - vis; }
+    let mx = su_max(0, ed_nl * 20 - vis);
+    w->ed_sc = su_clamp(w->ed_sc, 0, mx);
+}
+
+fn ed_insert(w: *W, t: *u8) {
+    ed_delete_sel(w);
+    su_input_insert(w, t);
+}
+
+fn ed_paste(w: *W) -> bool {
+    let c = ui_clipboard_text();
+    if (c[0] == 0) { return false; }
+    let t = su_str_dup(c);
+    if (!ed_multi(w)) { var i = 0; while (t[i] != 0) { if (t[i] == 10 || t[i] == 13 || t[i] == 9) { t[i] = ' '; } i++; } }
+    ed_insert(w, t);
+    free(t);
+    return true;
+}
+
+/// selects the word around the caret (double click)
+fn ed_select_word(w: *W) {
+    let n = strlen(w->text);
+    var a = w->caret; var b = w->caret;
+    if (a < n && ed_is_word(w->text[a] as int) || (a > 0 && ed_is_word(w->text[a - 1] as int))) {
+        while (a > 0 && ed_is_word(w->text[a - 1] as int)) { a--; }
+        while (b < n && ed_is_word(w->text[b] as int)) { b++; }
+    } else if (a < n) { b = su_min(n, a + su_utf8_len(w->text[a] as int)); }
+    w->sela = a + 1; w->caret = b;
+}
+
+/// a key for a focused input widget; true when the text changed
+fn ed_key(w: *W, name: *u8, text: *u8, mods: int) -> bool {
+    let shift = (mods & 1) != 0;
+    let ctrl = (mods & 2) != 0;
+    let multi = ed_multi(w);
+    var changed = false;
+    var keep_x = false;
+    let c0 = text[0] as int;
+    if (ctrl && (c0 == 'a' || c0 == 'A' || c0 == 1)) { w->sela = 1; w->caret = strlen(w->text); if (ed_secret(w)) { w->sela = 0; } }
+    else if (ctrl && (c0 == 'c' || c0 == 'C' || c0 == 3)) { if (ed_has_sel(w)) { let t = ed_selected_text(w); ui_clipboard_set(t); free(t); } }
+    else if (ctrl && (c0 == 'x' || c0 == 'X' || c0 == 24)) {
+        if (ed_has_sel(w)) { let t = ed_selected_text(w); ui_clipboard_set(t); free(t); changed = ed_delete_sel(w); }
+    }
+    else if (ctrl && (c0 == 'v' || c0 == 'V' || c0 == 22)) { changed = ed_paste(w); }
+    else if (su_str_eq(name, "Backspace")) {
+        if (ed_delete_sel(w)) { changed = true; }
+        else if (w->caret > 0) { su_input_delete(w, ctrl ? ed_word_prev(w) : su_caret_prev(w), w->caret); changed = true; }
+    }
+    else if (su_str_eq(name, "Delete")) {
+        if (ed_delete_sel(w)) { changed = true; }
+        else { let n = ctrl ? ed_word_next(w) : su_caret_next(w); if (n > w->caret) { su_input_delete(w, w->caret, n); changed = true; } }
+    }
+    else if (su_str_eq(name, "Left")) {
+        if (ed_has_sel(w) && !shift) { var a = 0; var b = 0; ed_range(w, &a, &b); w->sela = 0; w->caret = a; }
+        else { ed_move(w, ctrl ? ed_word_prev(w) : su_caret_prev(w), shift); }
+    }
+    else if (su_str_eq(name, "Right")) {
+        if (ed_has_sel(w) && !shift) { var a = 0; var b = 0; ed_range(w, &a, &b); w->sela = 0; w->caret = b; }
+        else { ed_move(w, ctrl ? ed_word_next(w) : su_caret_next(w), shift); }
+    }
+    else if (su_str_eq(name, "Home") || su_str_eq(name, "End")) {
+        let home = su_str_eq(name, "Home");
+        ed_layout(w);
+        var to = home ? 0 : strlen(w->text);
+        if (multi && !ctrl) { let l = ed_line_of(w->caret); to = home ? ed_ls[l] : ed_ls[l] + ed_ll[l]; }
+        ed_move(w, to, shift);
+    }
+    else if (multi && (su_str_eq(name, "Up") || su_str_eq(name, "Down") || su_str_eq(name, "PageUp") || su_str_eq(name, "PageDown"))) {
+        ed_layout(w);
+        let l = ed_line_of(w->caret);
+        let step = (su_str_eq(name, "PageUp") || su_str_eq(name, "PageDown")) ? su_max(1, (w->h - 18) / 20 - 1) : 1;
+        let dir = (su_str_eq(name, "Up") || su_str_eq(name, "PageUp")) ? -1 : 1;
+        if (ed_wantx < 0) { ed_wantx = ed_col_x(w, w->caret, l); }
+        let nl = l + dir * step;
+        if (nl < 0) { ed_move(w, 0, shift); ed_wantx = -1; }
+        else if (nl >= ed_nl) { ed_move(w, strlen(w->text), shift); ed_wantx = -1; }
+        else { ed_move(w, ed_idx_in_line(w, nl, ed_wantx), shift); }
+        keep_x = true;
+    }
+    else if (multi && su_str_eq(name, "Enter")) { ed_insert(w, "\n"); changed = true; }
+    else if (text[0] != 0 && !ctrl && (mods & 4) == 0) { ed_insert(w, text); changed = true; }
+    if (!keep_x) { ed_wantx = -1; }
+    ed_scroll_fix(w);
+    return changed;
+}

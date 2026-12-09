@@ -1,0 +1,174 @@
+import "../smoke_ui.kc";
+import "check.kc";
+
+var closes: int;
+fn on_close(w: int) { closes++; }
+
+fn find_ctl(tb: int, type: int) -> int {
+    for (id in 1..w_next) {
+        if (wp[id].alive != 0 && wp[id].kind == K_WINCTL && wp[id].value == type && su_vis(id)) {
+            // belongs to this title bar?
+            var p = wp[id].parent;
+            while (p != 0 && p != tb) { p = wp[p].parent; }
+            if (p == tb) { return id; }
+        }
+    }
+    return 0;
+}
+
+fn count_ctl(tb: int) -> int {
+    var n = 0;
+    for (id in 1..w_next) {
+        if (wp[id].alive != 0 && wp[id].kind == K_WINCTL) {
+            var p = wp[id].parent;
+            while (p != 0 && p != tb) { p = wp[p].parent; }
+            if (p == tb) { n++; }
+        }
+    }
+    return n;
+}
+
+fn main() -> int {
+    // --- title bar structure
+    ui_init("window", 640, 420);
+    ui_frameless(true);
+    let tb = ui_titlebar("Chrome test");
+    ui_button("body button");
+    su_layout(); su_build_order();
+    check(ui_body() != 0, "ui_titlebar creates a body container");
+    check_eq(wp[tb].y, 0, "the bar starts at the top edge");
+    check_eq(wp[tb].w, 640, "and spans the window");
+    check_eq(wp[tb].h, 40, "default height");
+    check(wp[ui_body()].y >= 40, "body is below the bar");
+    check_eq(count_ctl(tb), 3, "three controls by default");
+    let cl = find_ctl(tb, WC_CLOSE); let mx = find_ctl(tb, WC_MAX); let mn = find_ctl(tb, WC_MIN);
+    check(cl != 0 && mx != 0 && mn != 0, "min / max / close exist");
+    check(wp[cl].x > wp[mx].x && wp[mx].x > wp[mn].x, "order: minimize, maximize, close from left to right");
+    check_eq(wp[cl].x + wp[cl].w, 640, "close sits at the right edge (flush square style)");
+
+    // --- customization rebuilds the bar
+    ui_titlebar_controls(tb, WC_MIN | WC_CLOSE); su_layout();
+    check_eq(count_ctl(tb), 2, "controls mask: min + close");
+    check_eq(find_ctl(tb, WC_MAX), 0, "no maximize control");
+    ui_titlebar_controls(tb, WC_CLOSE); su_layout();
+    check_eq(count_ctl(tb), 1, "close only");
+    ui_titlebar_controls(tb, WC_ALL);
+    ui_titlebar_style(tb, WS_CIRCLE); su_layout();
+    let c2 = find_ctl(tb, WC_CLOSE);
+    check_eq(wp[c2].w, 26, "circle buttons are 26 px");
+    ui_titlebar_style(tb, WS_MAC); su_layout();
+    let c3 = find_ctl(tb, WC_CLOSE);
+    check(wp[c3].x < 100, "mac style puts the controls on the left");
+    ui_titlebar_buttons(tb, 20, -1); su_layout();
+    check_eq(wp[find_ctl(tb, WC_CLOSE)].w, 20, "custom button size");
+    ui_titlebar_buttons(tb, 0, -1);
+    ui_titlebar_style(tb, WS_SQUARE);
+    ui_titlebar_height(tb, 52); su_layout();
+    check_eq(wp[tb].h, 52, "custom height");
+    check_eq(wp[find_ctl(tb, WC_CLOSE)].h, 52, "square buttons follow the bar height");
+    ui_titlebar_height(tb, 40);
+    ui_titlebar_title(tb, "Renamed"); check_str(wp[tb].text, "Renamed", "title text");
+
+    // --- actions
+    su_layout(); su_build_order();
+    check(!ui_window_is_maximized(), "starts restored");
+    ui_click(find_ctl(tb, WC_MAX));
+    check(ui_window_is_maximized(), "maximize control maximizes (headless state)");
+    ui_click(find_ctl(tb, WC_MAX));
+    check(!ui_window_is_maximized(), "and restores");
+    check_eq(g_quit, 0, "not quitting yet");
+    ui_click(find_ctl(tb, WC_CLOSE));
+    check_eq(g_quit, 1, "close control quits the app");
+    g_quit = 0;
+    // callback + override
+    ui_titlebar_on_close(tb, on_close, true); su_layout(); su_build_order();
+    ui_click(find_ctl(tb, WC_CLOSE));
+    check_eq(closes, 1, "close callback runs");
+    check_eq(g_quit, 0, "override keeps the window open");
+    ui_titlebar_on_close(tb, on_close, false); su_layout(); su_build_order();
+    ui_click(find_ctl(tb, WC_CLOSE));
+    check(closes == 2 && g_quit == 1, "without override both happen");
+    g_quit = 0;
+
+    // --- dragging and double click on the bar
+    su_layout(); su_build_order();
+    let bx = 300; let by = 20;
+    ev_move(bx, by); ev_down(bx, by);
+    check_eq(g_tb_press, 1, "a press on the bar may become a drag");
+    ev_move(bx + 10, by);
+    check_eq(g_tb_press, 0, "moving the pointer turns it into a window move");
+    ev_up(bx + 10, by);
+    g_tb_last_up = 0;
+    ui_click_at(bx, by);
+    check(!ui_window_is_maximized(), "one click does not maximize");
+    ui_click_at(bx, by);
+    check(ui_window_is_maximized(), "double click maximizes");
+    su_layout(); su_build_order();
+    g_tb_last_up = 0;
+    ui_click_at(bx, by); ui_click_at(bx, by);
+    check(!ui_window_is_maximized(), "double click restores");
+
+    // --- edges (need an open native window: simulate)
+    g_win_open = 1;
+    check_eq(su_edge_at(2, 200), 7, "left edge");
+    check_eq(su_edge_at(637, 200), 3, "right edge");
+    check_eq(su_edge_at(300, 1), 1, "top edge");
+    check_eq(su_edge_at(300, 418), 5, "bottom edge");
+    check_eq(su_edge_at(2, 2), 0, "top-left corner");
+    check_eq(su_edge_at(637, 417), 4, "bottom-right corner");
+    check_eq(su_edge_at(320, 200), -1, "the middle is not an edge");
+    g_maximized = 1; check_eq(su_edge_at(2, 200), -1, "no resize edges when maximized");
+    g_maximized = 0; g_frameless = 0; check_eq(su_edge_at(2, 200), -1, "no resize edges for decorated windows");
+    g_frameless = 1; g_win_open = 0;
+
+    // --- rendering: controls show hover colours; close turns red
+    ui_set_clock(5000); ui_render_frame();
+    let c4 = find_ctl(tb, WC_CLOSE);
+    let cxm = wp[c4].x + 4; let cym = wp[c4].y + 4;
+    let idle = px(cxm, cym);
+    g_hover = c4; su_tween_step(1000, true); ui_render_frame();
+    let hot = px(cxm, cym);
+    check(hot != idle, "hovering the close button changes its look");
+    check(((hot >> 16) & 255) > ((hot >> 8) & 255) + 40, "the close hover is red");
+    ui_titlebar_colors(tb, -1, 0x2060c0, -1); ui_render_frame();
+    let c5 = find_ctl(tb, WC_CLOSE);
+    g_hover = c5; su_tween_step(1000, true); ui_render_frame();
+    check((px(wp[c5].x + 4, wp[c5].y + 4) & 255) > 120, "custom close hover colour");
+    g_hover = 0;
+
+    // --- translucent window: premultiplied alpha, transparent corners, translucent background
+    ui_init("alpha", 300, 200);
+    ui_frameless(true); ui_transparent(true); ui_window_radius(20); ui_background_opacity(60);
+    ui_label("hello");
+    ui_set_clock(5000); ui_render_frame();
+    check_eq(gfx_alpha, 1, "alpha mode on");
+    check_eq((gfx_px[0] as int) >> 24 & 255, 0, "the corner pixel is fully transparent");
+    let mid = (gfx_px[100 * 300 + 150] as int);
+    let a = (mid >> 24) & 255;
+    check(a > 130 && a < 175, "the background is about 60% opaque");
+    let edge = (gfx_px[100 * 300 + 0] as int);
+    check(((edge >> 24) & 255) > 0, "the straight edge is painted");
+    // premultiplied: no channel may exceed alpha
+    var ok = true;
+    for (k in 0..(300 * 200)) {
+        let v = gfx_px[k] as int; let aa = (v >> 24) & 255;
+        if (((v >> 16) & 255) > aa + 1 || ((v >> 8) & 255) > aa + 1 || (v & 255) > aa + 1) { ok = false; }
+    }
+    check(ok, "every pixel is a valid premultiplied colour");
+    // re-masking an already masked frame must not darken the corners further (partial redraw safety)
+    let c1 = gfx_px[3 * 300 + 3] as int;
+    scene_draw_clip(0, 0, 40, 40); su_finish_draw(0, 0, 40, 40);
+    check_eq(gfx_px[3 * 300 + 3] as int, c1, "partial redraw of a corner is idempotent");
+    // RGBA png
+    var n = 0; let png = png_encode_alpha(gfx_px, 300, 200, 1, &n);
+    check_eq(png[25] as int, 6, "RGBA PNG colour type");
+    check_eq(png[24] as int, 8, "8-bit samples");
+    free(png);
+    check(ui_screenshot("/tmp/smoke_ui_alpha.png"), "translucent screenshot written");
+    // maximized: square, opaque corners
+    ui_window_maximize(true); ui_render_frame();
+    let ca = ((gfx_px[0] as int) >> 24) & 255; let ma = ((gfx_px[100 * 300 + 150] as int) >> 24) & 255;
+    check(su_abs(ca - ma) <= 2, "maximized windows have square corners (same alpha as the middle)");
+    if (t_fail == 0) { printf("window: %d checks passed\n", t_n); }
+    return t_done();
+}

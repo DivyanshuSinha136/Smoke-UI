@@ -1,0 +1,608 @@
+// ui/render.kc -- widget -> SVG.
+//
+// Every widget becomes one flat <g id="wN"> in absolute coordinates (a select's open list is a second group,
+// id "pN"). Colours come from CSS classes (f-ac, s-bd, ...), so markup does not depend on the theme.
+// `with_anim` adds the entrance animation; it is only used the first time a widget is sent to the page.
+
+fn su_a(s: *Sb, name: *u8, v: int) {
+    sb_ch(s, ' '); sb_put(s, name); sb_put(s, "=\""); sb_int(s, v); sb_ch(s, '"');
+}
+
+fn su_as(s: *Sb, name: *u8, v: *u8) {
+    sb_ch(s, ' '); sb_put(s, name); sb_put(s, "=\""); sb_put(s, v); sb_ch(s, '"');
+}
+
+fn su_cls(s: *Sb, c: *u8) { sb_put(s, " class=\""); sb_put(s, c); sb_ch(s, '"'); }
+
+/// <rect .../>
+fn su_rect(s: *Sb, x: int, y: int, w: int, h: int, r: int, cls: *u8) {
+    sb_put(s, "<rect"); su_a(s, "x", x); su_a(s, "y", y); su_a(s, "width", w); su_a(s, "height", h);
+    if (r > 0) { su_a(s, "rx", r); }
+    su_cls(s, cls);
+    sb_put(s, "/>");
+}
+
+fn su_circle(s: *Sb, cx: int, cy: int, r: int, cls: *u8) {
+    sb_put(s, "<circle"); su_a(s, "cx", cx); su_a(s, "cy", cy); su_a(s, "r", r); su_cls(s, cls); sb_put(s, "/>");
+}
+
+/// <text> centred vertically on y; n < 0 means the whole string
+fn su_text(s: *Sb, x: int, y: int, size: int, weight: int, anchor: *u8, cls: *u8, t: *u8, n: int) {
+    sb_put(s, "<text"); su_a(s, "x", x); su_a(s, "y", y);
+    su_a(s, "font-size", size);
+    if (weight != 400) { su_a(s, "font-weight", weight); }
+    if (anchor != null) { su_as(s, "text-anchor", anchor); }
+    sb_put(s, " dy=\".35em\"");
+    su_cls(s, cls);
+    sb_ch(s, '>');
+    if (n < 0) { sb_esc(s, t); } else { sb_escn(s, t, n); }
+    sb_put(s, "</text>");
+}
+
+/// an icon at (x, y), size px; colour comes from the CSS class (t-xx sets `color`)
+fn su_icon_at(s: *Sb, name: *u8, x: int, y: int, size: int, cls: *u8) {
+    sb_put(s, "<g"); su_cls(s, cls);
+    sb_put(s, " fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(");
+    sb_int(s, x); sb_ch(s, ' '); sb_int(s, y); sb_put(s, ") scale(");
+    sb_dec(s, size * 1000 / 24, 1000, 3);
+    sb_put(s, ")\">");
+    icon_markup(s, name);
+    sb_put(s, "</g>");
+}
+
+/// colour token name of a tone
+fn su_tone(t: int) -> *u8 {
+    if (t == TONE_MUTED) { return "mu"; }
+    if (t == TONE_ACCENT) { return "ac"; }
+    if (t == TONE_OK) { return "ok"; }
+    if (t == TONE_WARN) { return "wn"; }
+    if (t == TONE_DANGER) { return "dg"; }
+    if (t == TONE_INFO) { return "inf"; }
+    return "tx";
+}
+
+/// class string "f-ac" / "t-ac" / "s-ac" for a token
+fn su_tokcls(s: *Sb, pre: *u8, tok: *u8) { sb_put(s, pre); sb_put(s, tok); }
+
+fn su_focus_ring(s: *Sb, x: int, y: int, w: int, h: int, r: int) {
+    sb_put(s, "<rect"); su_a(s, "x", x - 3); su_a(s, "y", y - 3); su_a(s, "width", w + 6); su_a(s, "height", h + 6); su_a(s, "rx", r + 3);
+    sb_put(s, " class=\"f-none s-ac\" stroke-width=\"2\" opacity=\".85\"/>");
+}
+
+fn su_open(s: *Sb, id: int, part: int, cls: *u8, with_anim: bool) {
+    let w = &wp[id];
+    sb_put(s, "<g id=\""); sb_ch(s, part == 0 ? 'w' : 'p'); sb_int(s, id); sb_put(s, "\" class=\"w ");
+    sb_put(s, cls);
+    if ((w->flags & F_DISABLED) != 0) { sb_put(s, " dis"); }
+    sb_put(s, "\" data-w=\""); sb_int(s, id); sb_put(s, "\"");
+    if (w->clip != 0) { sb_put(s, " clip-path=\"url(#c"); sb_int(s, w->clip); sb_put(s, ")\""); }
+    sb_ch(s, '>');
+    if (w->tip != null && part == 0) { sb_put(s, "<title>"); sb_esc(s, w->tip); sb_put(s, "</title>"); }
+    let cx = w->x + w->w / 2;
+    let cy = w->y + w->h / 2;
+    if (w->t_enter == 0) { w->t_enter = ui_now(); }
+    su_anim_t0 = w->t_enter;
+    if (with_anim) { anim_enter_open(s, w->enter, w->enter_delay, cx, cy); }
+    anim_loop_open(s, w->loop, cx, cy);
+    su_anim_t0 = w->play_t;
+    anim_play_open(s, w->play, w->play_seq, cx, cy);
+    su_anim_t0 = w->t_enter;
+}
+
+fn su_close(s: *Sb, id: int, with_anim: bool) {
+    let w = &wp[id];
+    anim_play_close(s, w->play, w->play_seq);
+    anim_loop_close(s, w->loop);
+    if (with_anim) { anim_enter_close(s, w->enter); }
+    sb_put(s, "</g>");
+}
+
+fn su_color_style(s: *Sb, w: *W, prop: *u8) {
+    if (w->color >= 0) { sb_put(s, " style=\""); sb_put(s, prop); sb_put(s, ":"); sb_color(s, w->color); sb_put(s, "\""); }
+}
+
+/// eased toggle position 0..1000 (the target until the first tween step has run)
+fn su_tween_t(w: *W) -> int {
+    if (w->tgl >= 0) { return w->tgl; }
+    return (w->flags & F_CHECKED) != 0 ? 1000 : 0;
+}
+
+/// eased value of a progress / ring in permille
+fn su_tween_v(w: *W) -> int {
+    if (w->dval >= 0) { return w->dval; }
+    return su_clamp(w->value, 0, 100) * 10;
+}
+
+/// x and width of the selected tab's label (the indicator's target)
+fn su_tab_target(w: *W, ox: *int, ow: *int) {
+    var x = w->x;
+    for (i in 0..su_item_count(w->text)) {
+        var l = 0;
+        let st = su_item(w->text, i, &l);
+        let tw = text_width_n(w->text + st, l, 14, true);
+        if (i == w->sel) { *ox = x + 14; *ow = tw; return; }
+        x = x + tw + 28;
+    }
+    *ox = w->x; *ow = 0;
+}
+
+fn su_cursor_cls(w: *W) -> *u8 { return w->on_click != null ? "hv" : "nopt"; }
+
+// ------------------------------------------------------------------ individual widgets
+
+fn su_r_label(s: *Sb, id: int, wa: bool) {
+    let w = &wp[id];
+    var size = 14; var bold = 0; var lh = 20;
+    su_label_style(w, &size, &bold, &lh);
+    var tok = su_tone(w->tone);
+    su_open(s, id, 0, w->on_click != null ? "hv" : "nopt", wa);
+    var st: int[64]; var ln: int[64];
+    var n = 1;
+    let t = w->text != null ? w->text : "";
+    if ((w->flags & F_WRAP) != 0) { n = text_wrap(t, size, bold != 0, w->w, &st[0], &ln[0], 64); }
+    else {
+        // explicit newlines only
+        n = text_wrap(t, size, bold != 0, 0, &st[0], &ln[0], 64);
+    }
+    for (i in 0..n) {
+        let y = w->y + i * lh + lh / 2;
+        var cls: u8[40];
+        sb_put(s, "<text"); su_a(s, "x", w->x); su_a(s, "y", y); su_a(s, "font-size", size);
+        if (bold != 0) { sb_put(s, w->variant == V_OVERLINE ? " font-weight=\"700\"" : " font-weight=\"650\""); }
+        sb_put(s, " dy=\".35em\" class=\"");
+        if (w->variant == V_MONO) { sb_put(s, "mono "); }
+        sb_put(s, "f-"); sb_put(s, tok); sb_put(s, "\"");
+        if (w->variant == V_OVERLINE) { sb_put(s, " letter-spacing=\"1.1\" style=\"text-transform:uppercase\""); }
+        if (w->color >= 0) { sb_put(s, " style=\"fill:"); sb_color(s, w->color); sb_put(s, "\""); }
+        sb_ch(s, '>');
+        var tl = ln[i];
+        var ell = false;
+        if ((w->flags & F_WRAP) == 0 && n == 1 && w->w > 0 && text_width_n(t + st[i], tl, size, bold != 0) > w->w + 1) {
+            tl = text_fit(t + st[i], size, bold != 0, w->w - text_width("...", size, false));
+            ell = true;
+        }
+        sb_escn(s, t + st[i], tl);
+        if (ell) { sb_put(s, "\xE2\x80\xA6"); }
+        sb_put(s, "</text>");
+    }
+    su_close(s, id, wa);
+}
+
+fn su_r_icon(s: *Sb, id: int, wa: bool) {
+    let w = &wp[id];
+    su_open(s, id, 0, w->on_click != null ? "hv" : "nopt", wa);
+    sb_put(s, "<g class=\"t-"); sb_put(s, su_tone(w->tone == TONE_DEFAULT ? TONE_DEFAULT : w->tone)); sb_put(s, "\"");
+    if (w->color >= 0) { sb_put(s, " style=\"color:"); sb_color(s, w->color); sb_put(s, "\""); }
+    sb_ch(s, '>');
+    su_icon_at(s, w->icon, w->x, w->y, w->fsize, "lift");
+    sb_put(s, "</g>");
+    su_close(s, id, wa);
+}
+
+fn su_r_button(s: *Sb, id: int, wa: bool) {
+    let w = &wp[id];
+    let r = w->radius >= 0 ? w->radius : th.radius;
+    let v = w->variant;
+    var cls = "hv";
+    if (v == B_GHOST) { cls = "hv ghost"; }
+    su_open(s, id, 0, cls, wa);
+    var fillc = "f-ac"; var txc = "f-onac"; var tcol = "t-onac";
+    if (v == B_SECONDARY) { fillc = "f-s2 s-bd"; txc = "f-tx"; tcol = "t-tx"; }
+    else if (v == B_GHOST) { fillc = "f-none"; txc = "f-tx"; tcol = "t-tx"; }
+    else if (v == B_DANGER) { fillc = "f-dg"; txc = "f-onac"; tcol = "t-onac"; }
+    else if (v == B_SUCCESS) { fillc = "f-ok"; txc = "f-onac"; tcol = "t-onac"; }
+    sb_put(s, "<rect"); su_a(s, "x", w->x); su_a(s, "y", w->y); su_a(s, "width", w->w); su_a(s, "height", w->h); su_a(s, "rx", r);
+    sb_put(s, " class=\"bg "); sb_put(s, fillc); sb_put(s, "\"");
+    if (v == B_SECONDARY) { sb_put(s, " stroke-width=\"1\""); }
+    if (w->color >= 0) { sb_put(s, " style=\"fill:"); sb_color(s, w->color); sb_put(s, "\""); }
+    sb_put(s, "/>");
+    if (v == B_PRIMARY || v == B_DANGER || v == B_SUCCESS) {
+        sb_put(s, "<rect"); su_a(s, "x", w->x); su_a(s, "y", w->y); su_a(s, "width", w->w); su_a(s, "height", w->h); su_a(s, "rx", r);
+        sb_put(s, " fill=\"url(#sheen)\" class=\"nopt\"/>");
+    }
+    if (g_focus == id) { su_focus_ring(s, w->x, w->y, w->w, w->h, r); }
+    let tw = text_width(w->text, 14, true);
+    let has_icon = w->icon != null;
+    var total = tw + (has_icon ? (tw > 0 ? 26 : 18) : 0);
+    var cx = w->x + w->w / 2;
+    var x0 = cx - total / 2;
+    sb_put(s, "<g class=\"lift\">");
+    if (has_icon) { su_icon_at(s, w->icon, x0, w->y + w->h / 2 - 9, 18, tcol); }
+    if (tw > 0) {
+        let tx = has_icon ? x0 + 26 : cx;
+        su_text(s, tx, w->y + w->h / 2, 14, 600, has_icon ? "start" : "middle", txc, w->text, -1);
+    }
+    sb_put(s, "</g>");
+    su_close(s, id, wa);
+}
+
+fn su_r_iconbtn(s: *Sb, id: int, wa: bool) {
+    let w = &wp[id];
+    su_open(s, id, 0, w->variant == B_GHOST ? "hv ghost" : "hv", wa);
+    let r = w->radius >= 0 ? w->radius : th.radius;
+    var fillc = "f-none";
+    var tcol = "t-tx";
+    if (w->variant == B_PRIMARY) { fillc = "f-ac"; tcol = "t-onac"; }
+    else if (w->variant == B_SECONDARY) { fillc = "f-s2 s-bd"; }
+    else if (w->variant == B_DANGER) { fillc = "f-dg"; tcol = "t-onac"; }
+    sb_put(s, "<rect"); su_a(s, "x", w->x); su_a(s, "y", w->y); su_a(s, "width", w->w); su_a(s, "height", w->h); su_a(s, "rx", r);
+    sb_put(s, " class=\"bg "); sb_put(s, fillc); sb_put(s, "\"/>");
+    if (g_focus == id) { su_focus_ring(s, w->x, w->y, w->w, w->h, r); }
+    let isz = w->w - 16 > 0 ? w->w - 16 : 18;
+    sb_put(s, "<g class=\"lift\">");
+    if (w->tone != TONE_DEFAULT) {
+        sb_put(s, "<g class=\"t-"); sb_put(s, su_tone(w->tone)); sb_put(s, "\">");
+        su_icon_at(s, w->icon, w->x + 8, w->y + 8, isz, "nopt");
+        sb_put(s, "</g>");
+    } else { su_icon_at(s, w->icon, w->x + 8, w->y + 8, isz, tcol); }
+    sb_put(s, "</g>");
+    su_close(s, id, wa);
+}
+
+fn su_r_check(s: *Sb, id: int, wa: bool) {
+    let w = &wp[id];
+    let on = (w->flags & F_CHECKED) != 0;
+    su_open(s, id, 0, "hv", wa);
+    let cy = w->y + w->h / 2;
+    // hit area
+    sb_put(s, "<rect"); su_a(s, "x", w->x); su_a(s, "y", w->y); su_a(s, "width", w->w + 4); su_a(s, "height", w->h); sb_put(s, " fill=\"transparent\"/>");
+    sb_put(s, "<rect"); su_a(s, "x", w->x); su_a(s, "y", cy - 9); su_a(s, "width", 18); su_a(s, "height", 18); su_a(s, "rx", 5);
+    let t = su_tween_t(w);
+    sb_put(s, " class=\"bg\" fill=\""); sb_color(s, col_mix(th.s1, th.ac, t)); sb_put(s, "\" stroke=\""); sb_color(s, col_mix(th.bd, th.ac, t)); sb_put(s, "\"");
+    sb_put(s, " stroke-width=\"1.5\"/>");
+    sb_put(s, "<path d=\"M4.5 9.5l3 3 6-6.5\" fill=\"none\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" class=\"mark s-onac\"");
+    sb_put(s, " transform=\"translate("); sb_int(s, w->x); sb_ch(s, ' '); sb_int(s, cy - 9); sb_put(s, ")\"");
+    sb_put(s, " stroke-dasharray=\"20\" stroke-dashoffset=\""); sb_int(s, 20 - 20 * t / 1000); sb_put(s, "\"/>");
+    if (g_focus == id) { su_focus_ring(s, w->x, cy - 9, 18, 18, 5); }
+    if (w->text != null && w->text[0] != 0) { su_text(s, w->x + 28, cy, 14, 400, "start", "f-tx", w->text, -1); }
+    su_close(s, id, wa);
+}
+
+fn su_r_radio(s: *Sb, id: int, wa: bool) {
+    let w = &wp[id];
+    let on = (w->flags & F_CHECKED) != 0;
+    su_open(s, id, 0, "hv", wa);
+    let cy = w->y + w->h / 2;
+    sb_put(s, "<rect"); su_a(s, "x", w->x); su_a(s, "y", w->y); su_a(s, "width", w->w + 4); su_a(s, "height", w->h); sb_put(s, " fill=\"transparent\"/>");
+    sb_put(s, "<circle"); su_a(s, "cx", w->x + 9); su_a(s, "cy", cy); su_a(s, "r", 9);
+    let t = su_tween_t(w);
+    sb_put(s, " class=\"bg f-s1\" stroke=\""); sb_color(s, col_mix(th.bd, th.ac, t)); sb_put(s, "\" stroke-width=\"1.5\"/>");
+    sb_put(s, "<circle"); su_a(s, "cx", w->x + 9); su_a(s, "cy", cy); su_a(s, "r", 5);
+    sb_put(s, " class=\"f-ac\" style=\"transform:scale(");
+    sb_dec(s, t, 1000, 3); sb_put(s, ")\"/>");
+    if (g_focus == id) { su_focus_ring(s, w->x, cy - 9, 18, 18, 9); }
+    if (w->text != null && w->text[0] != 0) { su_text(s, w->x + 28, cy, 14, 400, "start", "f-tx", w->text, -1); }
+    su_close(s, id, wa);
+}
+
+fn su_r_switch(s: *Sb, id: int, wa: bool) {
+    let w = &wp[id];
+    let on = (w->flags & F_CHECKED) != 0;
+    su_open(s, id, 0, "hv", wa);
+    let cy = w->y + w->h / 2;
+    sb_put(s, "<rect"); su_a(s, "x", w->x); su_a(s, "y", w->y); su_a(s, "width", w->w + 4); su_a(s, "height", w->h); sb_put(s, " fill=\"transparent\"/>");
+    sb_put(s, "<rect"); su_a(s, "x", w->x); su_a(s, "y", cy - 11); su_a(s, "width", 38); su_a(s, "height", 22); su_a(s, "rx", 11);
+    let t = su_tween_t(w);
+    sb_put(s, " class=\"bg\" fill=\""); sb_color(s, col_mix(th.bd, th.ac, t)); sb_put(s, "\"/>");
+    sb_put(s, "<circle"); su_a(s, "cx", w->x + 11); su_a(s, "cy", cy); su_a(s, "r", 8);
+    sb_put(s, " fill=\"#fff\" style=\"transform:translateX("); sb_dec(s, 16 * t, 1000, 3); sb_put(s, "px)\"/>");
+    if (g_focus == id) { su_focus_ring(s, w->x, cy - 11, 38, 22, 11); }
+    if (w->text != null && w->text[0] != 0) { su_text(s, w->x + 48, cy, 14, 400, "start", "f-tx", w->text, -1); }
+    su_close(s, id, wa);
+}
+
+fn su_frac(w: *W) -> int {
+    let span = w->vmax - w->vmin;
+    if (span <= 0) { return 0; }
+    return ((w->value - w->vmin) * 1000) / span;
+}
+
+fn su_r_slider(s: *Sb, id: int, wa: bool) {
+    let w = &wp[id];
+    su_open(s, id, 0, "hv", wa);
+    sb_put(s, " ");
+    let cy = w->y + w->h / 2;
+    let x0 = w->x + 10;
+    let tw = w->w - 20;
+    let fx = (tw * su_frac(w)) / 1000;
+    sb_put(s, "<rect data-drag=\"1\" fill=\"transparent\""); su_a(s, "x", w->x); su_a(s, "y", w->y); su_a(s, "width", w->w); su_a(s, "height", w->h); sb_put(s, "/>");
+    su_rect(s, x0, cy - 2, tw, 4, 2, "f-bd nopt");
+    su_rect(s, x0, cy - 2, fx, 4, 2, "f-ac nopt");
+    sb_put(s, "<circle"); su_a(s, "cx", x0 + fx); su_a(s, "cy", cy); su_a(s, "r", 9);
+    sb_put(s, " class=\"f-s1 s-ac nopt\" stroke-width=\"3\" style=\"filter:drop-shadow(0 1px 3px rgba(0,0,0,.45))\"/>");
+    if (g_focus == id) { su_focus_ring(s, w->x, w->y + 2, w->w, w->h - 4, 10); }
+    su_close(s, id, wa);
+}
+
+fn su_r_progress(s: *Sb, id: int, wa: bool) {
+    let w = &wp[id];
+    su_open(s, id, 0, "nopt", wa);
+    let h = w->h;
+    let tok = su_tone(w->tone == TONE_DEFAULT ? TONE_ACCENT : w->tone);
+    su_rect(s, w->x, w->y, w->w, h, h / 2, "f-s2");
+    if (w->value < 0) {
+        sb_put(s, "<clipPath id=\"pc"); sb_int(s, id); sb_put(s, "\"><rect"); su_a(s, "x", w->x); su_a(s, "y", w->y); su_a(s, "width", w->w); su_a(s, "height", h); su_a(s, "rx", h / 2); sb_put(s, "/></clipPath>");
+        sb_put(s, "<g clip-path=\"url(#pc"); sb_int(s, id); sb_put(s, ")\">");
+        let bw = w->w * 4 / 10;
+        sb_put(s, "<rect"); su_a(s, "x", w->x - bw); su_a(s, "y", w->y); su_a(s, "width", bw); su_a(s, "height", h); su_a(s, "rx", h / 2);
+        sb_put(s, " class=\"f-"); sb_put(s, tok); sb_put(s, "\"><animate attributeName=\"x\" from=\""); sb_int(s, w->x - bw);
+        sb_put(s, "\" to=\""); sb_int(s, w->x + w->w); sb_put(s, "\" dur=\"1.4s\" repeatCount=\"indefinite\" calcMode=\"spline\" keyTimes=\"0;1\" keySplines=\".4 0 .6 1\"/></rect></g>");
+    } else {
+        let dv = su_tween_v(w);
+        sb_put(s, "<rect"); su_a(s, "x", w->x); su_a(s, "y", w->y); su_a(s, "height", h); su_a(s, "rx", h / 2);
+        sb_put(s, " class=\"f-"); sb_put(s, tok); sb_put(s, "\" width=\""); sb_dec(s, w->w * dv, 1000, 3); sb_put(s, "\"/>");
+    }
+    su_close(s, id, wa);
+}
+
+fn su_r_ring(s: *Sb, id: int, wa: bool) {
+    let w = &wp[id];
+    su_open(s, id, 0, "nopt", wa);
+    let size = w->fsize;
+    let sw = su_max(4, size / 10);
+    let r = (size - sw) / 2;
+    let cx = w->x + size / 2;
+    let cy = w->y + size / 2;
+    let circ = r * 6283 / 1000;
+    let v = su_clamp(w->value, 0, 100);
+    let dv = su_tween_v(w);
+    let tok = su_tone(w->tone == TONE_DEFAULT ? TONE_ACCENT : w->tone);
+    sb_put(s, "<circle"); su_a(s, "cx", cx); su_a(s, "cy", cy); su_a(s, "r", r); su_a(s, "stroke-width", sw); sb_put(s, " class=\"f-none s-s2\"/>");
+    sb_put(s, "<circle"); su_a(s, "cx", cx); su_a(s, "cy", cy); su_a(s, "r", r); su_a(s, "stroke-width", sw);
+    sb_put(s, " class=\"ring f-none s-"); sb_put(s, tok); sb_put(s, "\" stroke-linecap=\"round\" transform=\"rotate(-90 ");
+    sb_int(s, cx); sb_ch(s, ' '); sb_int(s, cy); sb_put(s, ")\"");
+    su_a(s, "stroke-dasharray", circ + 1);
+    sb_put(s, " stroke-dashoffset=\""); sb_int(s, circ * (1000 - dv) / 1000); sb_put(s, "\"/>");
+    if (w->text != null) { su_text(s, cx, cy, su_max(11, size / 4), 650, "middle", "f-tx", w->text, -1); }
+    else {
+        sb_put(s, "<text"); su_a(s, "x", cx); su_a(s, "y", cy); su_a(s, "font-size", su_max(11, size / 4)); sb_put(s, " font-weight=\"650\" text-anchor=\"middle\" dy=\".35em\" class=\"f-tx\">");
+        sb_int(s, v); sb_put(s, "%</text>");
+    }
+    su_close(s, id, wa);
+}
+
+fn su_r_spinner(s: *Sb, id: int, wa: bool) {
+    let w = &wp[id];
+    su_open(s, id, 0, "nopt", wa);
+    let size = w->fsize;
+    let sw = su_max(2, size / 8);
+    let r = (size - sw) / 2;
+    let cx = w->x + size / 2;
+    let cy = w->y + size / 2;
+    let circ = r * 6283 / 1000;
+    sb_put(s, "<circle"); su_a(s, "cx", cx); su_a(s, "cy", cy); su_a(s, "r", r); su_a(s, "stroke-width", sw); sb_put(s, " class=\"f-none s-s2\"/>");
+    sb_put(s, "<circle"); su_a(s, "cx", cx); su_a(s, "cy", cy); su_a(s, "r", r); su_a(s, "stroke-width", sw);
+    sb_put(s, " class=\"f-none s-"); sb_put(s, su_tone(w->tone == TONE_DEFAULT ? TONE_ACCENT : w->tone)); sb_put(s, "\" stroke-linecap=\"round\"");
+    sb_put(s, " stroke-dasharray=\""); sb_int(s, circ * 28 / 100); sb_ch(s, ' '); sb_int(s, circ); sb_put(s, "\">");
+    sb_put(s, "<animateTransform attributeName=\"transform\" type=\"rotate\" from=\"0 "); sb_int(s, cx); sb_ch(s, ' '); sb_int(s, cy);
+    sb_put(s, "\" to=\"360 "); sb_int(s, cx); sb_ch(s, ' '); sb_int(s, cy); sb_put(s, "\" dur=\"0.9s\" repeatCount=\"indefinite\"/></circle>");
+    su_close(s, id, wa);
+}
+
+fn su_mask_text(t: *u8) -> *u8 {
+    // one bullet per code point
+    let sb = sb_new();
+    var i = 0;
+    while (t[i] != 0) {
+        if (!((t[i] as int) >= 128 && (t[i] as int) < 192)) { sb_put(sb, "\xE2\x80\xA2"); }
+        i++;
+    }
+    let r = sb_take(sb);
+    sb_free(sb);
+    return r;
+}
+
+fn su_r_input(s: *Sb, id: int, wa: bool) {
+    let w = &wp[id];
+    let focused = g_focus == id;
+    let r = w->radius >= 0 ? w->radius : th.radius;
+    su_open(s, id, 0, "txt-in", wa);
+    sb_put(s, "<rect"); su_a(s, "x", w->x); su_a(s, "y", w->y); su_a(s, "width", w->w); su_a(s, "height", w->h); su_a(s, "rx", r);
+    sb_put(s, focused ? " class=\"bg f-s1 s-ac\"" : " class=\"bg f-s1 s-bd\""); sb_put(s, " stroke-width=\"1.5\"/>");
+    if (focused) {
+        sb_put(s, "<rect"); su_a(s, "x", w->x - 2); su_a(s, "y", w->y - 2); su_a(s, "width", w->w + 4); su_a(s, "height", w->h + 4); su_a(s, "rx", r + 2);
+        sb_put(s, " class=\"f-none s-ac nopt\" stroke-width=\"3\" opacity=\".28\"/>");
+    }
+    let ix = w->x + 12;
+    let iw = w->w - 24;
+    sb_put(s, "<clipPath id=\"ic"); sb_int(s, id); sb_put(s, "\"><rect"); su_a(s, "x", ix); su_a(s, "y", w->y); su_a(s, "width", iw); su_a(s, "height", w->h); sb_put(s, "/></clipPath>");
+    sb_put(s, "<g clip-path=\"url(#ic"); sb_int(s, id); sb_put(s, ")\">");
+    var shown = w->text != null ? w->text : "";
+    var masked: *u8 = null;
+    if ((w->flags & F_PASSWORD) != 0 && shown[0] != 0) { masked = su_mask_text(shown); shown = masked; }
+    let multi = (w->flags & F_MULTI) != 0;
+    let showcaret = focused && (w->flags & F_DISABLED) == 0;
+    var sa = 0; var sb2 = 0;
+    let hassel = focused && ed_has_sel(w);
+    if (hassel) { ed_range(w, &sa, &sb2); }
+    if (multi) {
+        ed_layout(w);
+        let top = w->y + 9 - w->ed_sc;
+        if (w->text[0] == 0 && w->text2 != null) {
+            var ps: int[16]; var pl: int[16];
+            let pn = text_wrap(w->text2, 14, false, iw, &ps[0], &pl[0], 16);
+            for (l in 0..pn) { if (pl[l] > 0) { su_text(s, ix, top + 10 + l * 20, 14, 400, "start", "f-mu", w->text2 + ps[l], pl[l]); } }
+        }
+        for (l in 0..ed_nl) {
+            let ly = top + l * 20;
+            if (ly + 20 < w->y || ly > w->y + w->h) { continue; }
+            if (hassel) {
+                let a0 = su_max(sa, ed_ls[l]); let b0 = su_min(sb2, ed_ls[l] + ed_ll[l]);
+                let nlsel = sb2 > ed_ls[l] + ed_ll[l] && sa <= ed_ls[l] + ed_ll[l];
+                if (b0 > a0 || nlsel) {
+                    let x0 = ix + (b0 > a0 ? ed_col_x(w, a0, l) : ed_col_x(w, ed_ls[l] + ed_ll[l], l));
+                    var x1 = ix + (b0 > a0 ? ed_col_x(w, b0, l) : ed_col_x(w, ed_ls[l] + ed_ll[l], l));
+                    if (nlsel) { x1 = x1 + 5; }
+                    sb_put(s, "<rect"); su_a(s, "x", x0); su_a(s, "y", ly + 1); su_a(s, "width", x1 - x0); su_a(s, "height", 18); sb_put(s, " class=\"f-ac nopt\" opacity=\".32\"/>");
+                }
+            }
+            if (ed_ll[l] > 0) { su_text(s, ix, ly + 10, 14, 400, "start", "f-tx", w->text + ed_ls[l], ed_ll[l]); }
+        }
+        if (showcaret) {
+            let cl = ed_line_of(w->caret);
+            let cx = ix + ed_col_x(w, w->caret, cl);
+            sb_put(s, "<rect"); su_a(s, "x", cx); su_a(s, "y", top + cl * 20 + 1); sb_put(s, " width=\"1.6\" height=\"18\" rx=\".8\" class=\"f-ac\">");
+            sb_put(s, "<animate attributeName=\"opacity\" values=\"1;1;0;0\" keyTimes=\"0;.5;.5;1\" dur=\"1.06s\" repeatCount=\"indefinite\"/></rect>");
+        }
+    } else {
+        let cy = w->y + w->h / 2;
+        var caret = w->caret;
+        let n = strlen(shown);
+        if ((w->flags & F_PASSWORD) != 0) {
+            // caret index counts bytes of the real text; map to bullets (3 bytes each)
+            var cp = 0; var i = 0;
+            while (i < caret && w->text[i] != 0) { if (!((w->text[i] as int) >= 128 && (w->text[i] as int) < 192)) { cp++; } i++; }
+            caret = cp * 3;
+        }
+        if (caret > n) { caret = n; }
+        let cw = text_width_n(shown, caret, 14, false);
+        var off = 0;
+        if (cw > iw - 4) { off = cw - (iw - 4); }
+        if (hassel) {
+            let x0 = ix - off + text_width_n(shown, sa, 14, false);
+            let x1 = ix - off + text_width_n(shown, sb2, 14, false);
+            sb_put(s, "<rect"); su_a(s, "x", x0); su_a(s, "y", cy - 10); su_a(s, "width", x1 - x0); sb_put(s, " height=\"20\" class=\"f-ac nopt\" opacity=\".32\"/>");
+        }
+        if (n == 0) {
+            if (w->text2 != null) { su_text(s, ix, cy, 14, 400, "start", "f-mu", w->text2, -1); }
+        } else {
+            su_text(s, ix - off, cy, 14, 400, "start", "f-tx", shown, -1);
+        }
+        if (showcaret) {
+            sb_put(s, "<rect"); su_a(s, "x", ix - off + cw); su_a(s, "y", cy - 9); sb_put(s, " width=\"1.6\" height=\"18\" rx=\".8\" class=\"f-ac\">");
+            sb_put(s, "<animate attributeName=\"opacity\" values=\"1;1;0;0\" keyTimes=\"0;.5;.5;1\" dur=\"1.06s\" repeatCount=\"indefinite\"/></rect>");
+        }
+    }
+    sb_put(s, "</g>");
+    if (masked != null) { free(masked); }
+    su_close(s, id, wa);
+}
+
+fn su_r_tabs(s: *Sb, id: int, wa: bool) {
+    let w = &wp[id];
+    su_open(s, id, 0, "", wa);
+    su_rect(s, w->x, w->y + w->h - 1, w->w, 1, 0, "f-bd nopt");
+    var x = w->x;
+    var selx = w->x; var selw = 0;
+    let cnt = su_item_count(w->text);
+    for (i in 0..cnt) {
+        var l = 0;
+        let st = su_item(w->text, i, &l);
+        let tw = text_width_n(w->text + st, l, 14, true);
+        let iw = tw + 28;
+        let on = i == w->sel;
+        if (on) { selx = x + 14; selw = tw; }
+        sb_put(s, "<g class=\"tab hv\" data-i=\""); sb_int(s, i); sb_put(s, "\">");
+        sb_put(s, "<rect"); su_a(s, "x", x); su_a(s, "y", w->y); su_a(s, "width", iw); su_a(s, "height", w->h); sb_put(s, " fill=\"transparent\"/>");
+        sb_put(s, "<text"); su_a(s, "x", x + iw / 2); su_a(s, "y", w->y + w->h / 2 - 1); sb_put(s, " font-size=\"14\" font-weight=\"600\" text-anchor=\"middle\" dy=\".35em\" class=\"tt ");
+        sb_put(s, on ? "f-tx" : "f-mu"); sb_put(s, "\">");
+        sb_escn(s, w->text + st, l);
+        sb_put(s, "</text></g>");
+        x = x + iw;
+    }
+    if (g_focus == id) { su_focus_ring(s, w->x, w->y, w->w, w->h, 8); }
+    if (w->ind_x >= 0) { selx = w->ind_x; selw = w->ind_w; }
+    sb_put(s, "<rect"); su_a(s, "x", 0); su_a(s, "y", w->y + w->h - 3); su_a(s, "width", selw); sb_put(s, " height=\"3\" rx=\"1.5\" class=\"f-ac nopt\" style=\"transform:translateX(");
+    sb_int(s, selx); sb_put(s, "px)\"/>");
+    su_close(s, id, wa);
+}
+
+fn su_r_select(s: *Sb, id: int, wa: bool) {
+    let w = &wp[id];
+    let open = (w->flags & F_OPEN) != 0;
+    let focused = g_focus == id || open;
+    let r = w->radius >= 0 ? w->radius : th.radius;
+    su_open(s, id, 0, "hv", wa);
+    sb_put(s, "<rect"); su_a(s, "x", w->x); su_a(s, "y", w->y); su_a(s, "width", w->w); su_a(s, "height", w->h); su_a(s, "rx", r);
+    sb_put(s, focused ? " class=\"bg f-s1 s-ac\"" : " class=\"bg f-s1 s-bd\""); sb_put(s, " stroke-width=\"1.5\"/>");
+    var l = 0;
+    let st = su_item(w->text, w->sel, &l);
+    if (w->sel >= 0 && w->sel < su_item_count(w->text)) { su_text(s, w->x + 12, w->y + w->h / 2, 14, 400, "start", "f-tx", w->text + st, l); }
+    else if (w->text2 != null) { su_text(s, w->x + 12, w->y + w->h / 2, 14, 400, "start", "f-mu", w->text2, -1); }
+    su_icon_at(s, open ? "chevron-up" : "chevron-down", w->x + w->w - 30, w->y + w->h / 2 - 9, 18, "t-mu");
+    su_close(s, id, wa);
+}
+
+/// the open list of a select: group "pN", drawn after everything else
+fn su_r_select_popup(s: *Sb, id: int) {
+    let w = &wp[id];
+    let cnt = su_item_count(w->text);
+    let rowh = 36;
+    let ph = cnt * rowh + 8;
+    var y = w->y + w->h + 6;
+    if (y + ph > g_h - 8 && w->y - ph - 6 > 8) { y = w->y - ph - 6; }
+    sb_put(s, "<g id=\"p"); sb_int(s, id); sb_put(s, "\" class=\"w\" data-w=\""); sb_int(s, id); sb_put(s, "\">");
+    sb_put(s, "<rect"); su_a(s, "x", w->x); su_a(s, "y", y); su_a(s, "width", w->w); su_a(s, "height", ph); su_a(s, "rx", 12);
+    sb_put(s, " class=\"f-s1 s-bd\" stroke-width=\"1\" filter=\"url(#sh)\"/>");
+    for (i in 0..cnt) {
+        var l = 0;
+        let st = su_item(w->text, i, &l);
+        let ry = y + 4 + i * rowh;
+        sb_put(s, "<g class=\"row hv\" data-i=\""); sb_int(s, i); sb_put(s, "\">");
+        sb_put(s, "<rect"); su_a(s, "x", w->x + 4); su_a(s, "y", ry); su_a(s, "width", w->w - 8); su_a(s, "height", rowh); su_a(s, "rx", 8);
+        sb_put(s, i == w->sel ? " class=\"bg f-s2\"/>" : " class=\"bg f-none\"/>");
+        su_text(s, w->x + 16, ry + rowh / 2, 14, i == w->sel ? 600 : 400, "start", "f-tx", w->text + st, l);
+        if (i == w->sel) { su_icon_at(s, "check", w->x + w->w - 32, ry + rowh / 2 - 8, 16, "t-ac"); }
+        sb_put(s, "</g>");
+    }
+    sb_put(s, "</g>");
+}
+
+fn su_r_badge(s: *Sb, id: int, wa: bool) {
+    let w = &wp[id];
+    su_open(s, id, 0, "nopt", wa);
+    let tok = su_tone(w->tone);
+    sb_put(s, "<rect"); su_a(s, "x", w->x); su_a(s, "y", w->y); su_a(s, "width", w->w); su_a(s, "height", w->h); su_a(s, "rx", w->h / 2);
+    sb_put(s, " class=\"f-"); sb_put(s, w->tone == TONE_DEFAULT ? "s2" : tok); sb_put(s, "\" fill-opacity=\""); sb_put(s, w->tone == TONE_DEFAULT ? "1" : ".18"); sb_put(s, "\"/>");
+    su_text(s, w->x + w->w / 2, w->y + w->h / 2, 12, 650, "middle", w->tone == TONE_DEFAULT ? "f-mu" : (tok[0] == 'a' ? "f-ac" : (tok[0] == 'o' ? "f-ok" : (tok[0] == 'w' ? "f-wn" : (tok[0] == 'd' ? "f-dg" : (tok[0] == 'i' ? "f-inf" : "f-mu"))))), w->text, -1);
+    su_close(s, id, wa);
+}
+
+fn su_r_chip(s: *Sb, id: int, wa: bool) {
+    let w = &wp[id];
+    su_open(s, id, 0, w->on_click != null ? "hv" : "nopt", wa);
+    sb_put(s, "<rect"); su_a(s, "x", w->x); su_a(s, "y", w->y); su_a(s, "width", w->w); su_a(s, "height", w->h); su_a(s, "rx", w->h / 2);
+    sb_put(s, " class=\"bg f-s2 s-bd\" stroke-width=\"1\"/>");
+    var tx = w->x + w->w / 2;
+    var anchor = "middle";
+    if (w->icon != null) { su_icon_at(s, w->icon, w->x + 10, w->y + w->h / 2 - 8, 16, "t-mu"); tx = w->x + 32; anchor = "start"; }
+    su_text(s, tx, w->y + w->h / 2, 13, 500, anchor, "f-tx", w->text, -1);
+    su_close(s, id, wa);
+}
+
+fn su_r_avatar(s: *Sb, id: int, wa: bool) {
+    let w = &wp[id];
+    su_open(s, id, 0, w->on_click != null ? "hv" : "nopt", wa);
+    let size = w->fsize;
+    var h = su_hash(w->text != null ? w->text : "?", strlen(w->text != null ? w->text : "?"));
+    if (h < 0) { h = 0 - h; }
+    let k = h % 6;
+    var tok = "ac";
+    if (k == 1) { tok = "inf"; } else if (k == 2) { tok = "ok"; } else if (k == 3) { tok = "wn"; } else if (k == 4) { tok = "ac2"; } else if (k == 5) { tok = "dg"; }
+    sb_put(s, "<circle"); su_a(s, "cx", w->x + size / 2); su_a(s, "cy", w->y + size / 2); su_a(s, "r", size / 2);
+    sb_put(s, " class=\"bg f-"); sb_put(s, tok); sb_put(s, "\"/>");
+    sb_put(s, "<circle"); su_a(s, "cx", w->x + size / 2); su_a(s, "cy", w->y + size / 2); su_a(s, "r", size / 2); sb_put(s, " fill=\"url(#sheen)\"/>");
+    su_text(s, w->x + size / 2, w->y + size / 2, size * 38 / 100, 650, "middle", "f-onac", w->text, -1);
+    su_close(s, id, wa);
+}
+
+fn su_r_svg(s: *Sb, id: int, wa: bool) {
+    let w = &wp[id];
+    su_open(s, id, 0, "nopt", wa);
+    sb_put(s, "<svg"); su_a(s, "x", w->x); su_a(s, "y", w->y); su_a(s, "width", w->w); su_a(s, "height", w->h);
+    sb_put(s, " viewBox=\"0 0 "); sb_int(s, w->w); sb_ch(s, ' '); sb_int(s, w->h); sb_put(s, "\" overflow=\"hidden\">");
+    // raw markup: newlines would break the line-based patch format, so they become spaces
+    if (w->text != null) {
+        var i = 0;
+        while (w->text[i] != 0) { sb_ch(s, w->text[i] == 10 ? 32 : w->text[i] as int); i++; }
+    }
+    sb_put(s, "</svg>");
+    su_close(s, id, wa);
+}
+
+fn su_data_max(w: *W) -> int {
+    var m = 1;
+    for (i in 0..w->ndata) { if (w->data[i] > m) { m = w->data[i]; } }
+    return m;
+}
+

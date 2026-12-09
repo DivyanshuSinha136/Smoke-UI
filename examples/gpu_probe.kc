@@ -1,0 +1,19 @@
+// examples/gpu_probe.kc -- which renderer does this machine get?  Opens a window, draws one frame, prints the answer, optionally saves a screenshot.
+//     ./gpu_probe [shot.png]        SMOKE_UI_GPU=0|auto|force
+import "smoke_ui.kc";
+
+fn main(argc: int, argv: **u8) -> int {
+    ui_init("GPU probe", 480, 320);
+    ui_heading("Hello, Smoke UI");
+    ui_paragraph("Rendered by the GPU when a hardware OpenGL driver is available, by the CPU otherwise.");
+    ui_button_icon("Say hello", "zap");
+    ui_progress(60);
+    if (!ui_open()) { println("no display"); return 1; }
+    println(f"render path : {ui_render_path()}");
+    println(f"present path: {ui_present_path()}");
+    if (ui_gpu_active()) { println(f"gl renderer : {ui_gl_renderer()}  ({ui_gl_version()})"); }
+    else { let why = ui_gpu_reason(); if (why != null) { println(f"gpu unused  : {why}"); } }
+    if (argc > 1) { ui_set_clock(4000); ui_screenshot(argv[1]); }
+    ui_close();
+    return 0;
+}

@@ -1,0 +1,85 @@
+import "../smoke_ui.kc";
+import "check.kc";
+
+fn main() -> int {
+    theme_set(THEME_SMOKE);
+    gfx_init(120, 80);
+    gfx_clear(0x000000);
+    // pixel-aligned rectangle: full coverage inside, none outside
+    paint_solid(0xff0000, 1.0);
+    path_reset(); path_rect(10.0, 10.0, 20.0, 20.0, 0.0); fill_path();
+    check_eq(px(20, 20), 0xff0000, "rect interior");
+    check_eq(px(9, 20), 0x000000, "outside left");
+    check_eq(px(30, 20), 0x000000, "outside right");
+    // half-pixel edge: ~50% coverage
+    gfx_clear(0);
+    path_reset(); path_rect(10.5, 10.0, 10.0, 10.0, 0.0); fill_path();
+    let e = (px(10, 15) >> 16) & 255;
+    check(e > 110 && e < 146, "anti-aliased edge is about half covered");
+    // alpha
+    gfx_clear(0x000000);
+    paint_solid(0xffffff, 0.5);
+    path_reset(); path_rect(0.0, 0.0, 10.0, 10.0, 0.0); fill_path();
+    let a = px(5, 5) & 255;
+    check(a > 120 && a < 136, "50% alpha blend");
+    // group opacity
+    gfx_clear(0x000000); g_alpha = 0.25; paint_solid(0xffffff, 1.0);
+    path_reset(); path_rect(0.0, 0.0, 10.0, 10.0, 0.0); fill_path(); g_alpha = 1.0;
+    check(px(5, 5) < 0x484848 && px(5, 5) > 0x383838, "group opacity");
+    // clipping
+    gfx_clear(0); clip_x0 = 0; clip_y0 = 0; clip_x1 = 15; clip_y1 = 15;
+    paint_solid(0x00ff00, 1.0);
+    path_reset(); path_rect(0.0, 0.0, 50.0, 50.0, 0.0); fill_path();
+    check_eq(px(10, 10), 0x00ff00, "inside clip");
+    check_eq(px(20, 20), 0, "outside clip");
+    clip_x1 = gfx_w; clip_y1 = gfx_h;
+    // circle area ~ pi r^2
+    gfx_clear(0); paint_solid(0xffffff, 1.0);
+    path_reset(); path_ellipse(60.0, 40.0, 20.0, 20.0); fill_path();
+    var sum = 0;
+    for (y in 0..80) { for (x in 0..120) { sum = sum + (px(x, y) & 255); } }
+    let area = sum / 255;
+    check(area > 1230 && area < 1285, "circle area");
+    // winding: a donut (outer ccw + inner cw) has a hole
+    gfx_clear(0); paint_solid(0xffffff, 1.0);
+    path_reset(); path_from_d("M10 10h60v60h-60z M25 25v30h30v-30z"); fill_path();
+    check_eq(px(15, 15), 0xffffff, "ring body");
+    check_eq(px(40, 40), 0, "ring hole");
+    // stroke width
+    gfx_clear(0); paint_solid(0xffffff, 1.0); sk_round_cap = 0; sk_round_join = 0;
+    path_reset(); path_move(10.0, 40.0); path_line(100.0, 40.0); stroke_path(6.0);
+    check_eq(px(50, 40), 0xffffff, "stroke centre");
+    check_eq(px(50, 36), 0, "stroke edge outside");
+    check(px(50, 38) > 0xf0f0f0, "stroke edge inside");
+    // arcs and relative commands
+    gfx_clear(0); paint_solid(0xffffff, 1.0);
+    path_reset(); path_from_d("M20 40a20 20 0 1 0 40 0a20 20 0 1 0-40 0z"); fill_path();
+    check_eq(px(40, 40), 0xffffff, "arc circle centre");
+    check_eq(px(40, 15), 0, "arc circle outside");
+    // dashes
+    gfx_clear(0); paint_solid(0xffffff, 1.0); dash_n = 2; dash_arr[0] = 10.0; dash_arr[1] = 10.0; dash_off = 0.0;
+    path_reset(); path_move(0.0, 40.0); path_line(100.0, 40.0); stroke_path(4.0); dash_n = 0;
+    check(px(5, 40) > 0xc0c0c0 && px(15, 40) < 0x303030 && px(25, 40) > 0xc0c0c0, "dash pattern");
+    // linear gradient
+    gfx_clear(0);
+    pt_kind = PK_LINEAR; gr_x1 = 0.0; gr_y1 = 0.0; gr_x2 = 100.0; gr_y2 = 0.0; gr_n = 2;
+    gr_off[0] = 0.0; gr_col[0] = 0x000000; gr_op[0] = 1.0; gr_off[1] = 1.0; gr_col[1] = 0xffffff; gr_op[1] = 1.0; pt_alpha = 1.0;
+    path_reset(); path_rect(0.0, 0.0, 100.0, 10.0, 0.0); fill_path();
+    check(px(10, 5) < px(50, 5) && px(50, 5) < px(90, 5), "gradient increases");
+    pt_kind = PK_SOLID;
+    // text draws something and measures consistently
+    gfx_clear(0); paint_solid(0xffffff, 1.0);
+    let w = text_draw(0, "Hello", 5, 10.0, 40.0, 20.0, 0, 0.0, 0);
+    var lit = 0;
+    for (y in 20..50) { for (x in 8..100) { if (px(x, y) > 0x808080) { lit++; } } }
+    check(lit > 60, "text draws pixels");
+    check(int(w) == text_width("Hello", 20, false) || su_abs(int(w) - text_width("Hello", 20, false)) <= 1, "drawn width matches measured width");
+    // png encoder: signature, IHDR dims
+    var n = 0;
+    let png = png_encode(gfx_px, gfx_w, gfx_h, &n);
+    check(n > 200 && png[1] == 'P' && png[2] == 'N' && png[3] == 'G', "png signature");
+    check_eq(((png[16] as int) << 24) | ((png[17] as int) << 16) | ((png[18] as int) << 8) | (png[19] as int), 120, "png width");
+    free(png);
+    if (t_fail == 0) { printf("gfx: %d checks passed\n", t_n); }
+    return t_done();
+}

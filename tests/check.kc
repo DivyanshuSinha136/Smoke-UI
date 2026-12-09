@@ -1,0 +1,23 @@
+// tests/check.kc -- tiny assertion helpers shared by the tests
+var t_fail: int;
+var t_n: int;
+
+fn check(ok: bool, what: *u8) {
+    t_n++;
+    if (!ok) { t_fail++; printf("FAIL: %s\n", what); }
+}
+
+fn check_eq(a: int, b: int, what: *u8) {
+    t_n++;
+    if (a != b) { t_fail++; printf("FAIL: %s (got %d, want %d)\n", what, a, b); }
+}
+
+fn check_str(a: *u8, b: *u8, what: *u8) {
+    t_n++;
+    if (!su_str_eq(a, b)) { t_fail++; printf("FAIL: %s (got '%s', want '%s')\n", what, a == null ? "(null)" : a, b); }
+}
+
+/// 0 when everything passed
+fn t_done() -> int { return t_fail == 0 ? 0 : 1; }
+
+fn px(x: int, y: int) -> int { return (gfx_px[y * gfx_w + x] as int) & 0xFFFFFF; }

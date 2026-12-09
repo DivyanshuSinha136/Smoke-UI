@@ -1,0 +1,571 @@
+// ui/widget.kc -- the widget tree: a pool of records addressed by integer ids, plus the builder API.
+//
+//   ui_vstack(12); ui_pad(id, 24);          containers push themselves; every widget created next goes inside
+//       let b = ui_button("Go"); ui_on_click(b, go);
+//   ui_end();                               pops the container
+//
+// Ids are never reused while the program runs (the patch protocol relies on that); the pool holds MAX_W
+// widgets. Strings given to the API are copied.
+
+const MAX_W = 8192;
+
+const K_VSTACK = 1;
+const K_HSTACK = 2;
+const K_ZSTACK = 3;
+const K_GRID = 4;
+const K_SCROLL = 5;
+const K_CARD = 6;
+const K_SPACER = 7;
+const K_DIVIDER = 8;
+const K_LABEL = 9;
+const K_ICON = 10;
+const K_BUTTON = 11;
+const K_ICONBTN = 12;
+const K_CHECK = 13;
+const K_RADIO = 14;
+const K_SWITCH = 15;
+const K_SLIDER = 16;
+const K_PROGRESS = 17;
+const K_RING = 18;
+const K_SPINNER = 19;
+const K_INPUT = 20;
+const K_TABS = 21;
+const K_BADGE = 22;
+const K_CHIP = 23;
+const K_AVATAR = 24;
+const K_SVG = 25;
+const K_BARS = 26;
+const K_LINES = 27;
+const K_DONUT = 28;
+const K_SELECT = 29;
+const K_TOAST = 30;
+const K_MODAL = 31;
+const K_ACCORD = 32;
+const K_TITLEBAR = 33;     // window title bar (a row; drags the window)
+const K_WINCTL = 34;       // minimize / maximize / close button
+
+const ALIGN_STRETCH = 0;
+const ALIGN_START = 1;
+const ALIGN_CENTER = 2;
+const ALIGN_END = 3;
+const ALIGN_FILL = 4;       // stretch every child, even buttons
+
+const JUST_START = 0;
+const JUST_CENTER = 1;
+const JUST_END = 2;
+const JUST_BETWEEN = 3;
+const JUST_AROUND = 4;
+
+const F_DISABLED = 1;
+const F_CHECKED = 2;
+const F_HIDDEN = 4;
+const F_WRAP = 8;
+const F_OPEN = 16;
+const F_OVERLAY = 32;
+const F_PASSWORD = 64;
+const F_BOLD = 128;
+const F_FLAT = 256;        // card without border / shadow
+const F_MULTI = 1024;      // input: several lines (ui_textarea)
+const F_NOCLOSE = 512;     // modal: backdrop click does not dismiss
+
+// label variants
+const V_BODY = 0;
+const V_HEADING = 1;
+const V_TITLE = 2;
+const V_CAPTION = 3;
+const V_MONO = 4;
+const V_OVERLINE = 5;
+const V_DISPLAY = 6;
+
+// button variants
+const B_PRIMARY = 0;
+const B_SECONDARY = 1;
+const B_GHOST = 2;
+const B_DANGER = 3;
+const B_SUCCESS = 4;
+
+// colour tones (labels, icons, badges, progress, toasts)
+const TONE_DEFAULT = 0;
+const TONE_MUTED = 1;
+const TONE_ACCENT = 2;
+const TONE_OK = 3;
+const TONE_WARN = 4;
+const TONE_DANGER = 5;
+const TONE_INFO = 6;
+
+struct W {
+    kind: int, alive: int, parent: int, first: int, last: int, next: int, prev: int,
+    x: int, y: int, w: int, h: int, pw: int, ph: int,
+    fw: int, fh: int, grow: int,
+    pt: int, pr: int, pb: int, pl: int,
+    gap: int, align: int, justify: int, selfa: int, cols: int,
+    text: *u8, text2: *u8, icon: *u8, tip: *u8,
+    variant: int, tone: int, fsize: int, color: int, flags: int, radius: int,
+    value: int, vmin: int, vmax: int, sel: int, caret: int, group: int,
+    on_click: fn(int), on_change: fn(int),
+    enter: int, enter_delay: int, loop: int, play: int, play_seq: int,
+    scroll: int, content_h: int, clip: int,
+    data: *int, ndata: int, user: int, t_enter: int, play_t: int,
+    hov: int, prs: int, tgl: int, dval: int, ind_x: int, ind_w: int, scroll_t: int,
+    sela: int, ed_sc: int
+}
+
+var wp: *W;               // the pool; wp[0] is unused (id 0 = none)
+var w_next: int;          // next id to hand out
+var w_cur: int;           // the container new widgets go into
+var w_stack: int[64];
+var w_sp: int;
+var w_root: int;
+var w_last: int;          // the widget created most recently
+var g_w: int;             // viewport size in px
+var g_h: int;
+var g_title: *u8;
+var g_focus: int;
+var g_dirty_layout: int;
+var g_on_key: fn(*u8, int);
+var g_on_resize: fn(int, int);
+var g_quit: int;
+var g_default_enter: int = 2;   // EN_RISE: new widgets fade/rise in (ui_default_enter changes it)
+var g_started: int;            // set once the window is running: later widgets are not staggered
+var g_t0: int;            // su_now_ms() at start-up: the engine clock is relative to it
+
+/// ms since the app started (the clock animations use)
+fn ui_now() -> int { return su_now_ms() - g_t0; }
+
+fn ui_widget(id: int) -> *W { return &wp[id]; }
+
+fn su_set_str(old: *u8, s: *u8) -> *u8 {
+    if (old != null) { free(old); }
+    return su_str_dup(s);
+}
+
+fn su_new(kind: int) -> int {
+    if (w_next >= MAX_W) { return 0; }
+    let id = w_next;
+    w_next++;
+    let w = &wp[id];
+    w->kind = kind;
+    w->alive = 1;
+    w->color = -1;
+    w->vmax = 100;
+    w->radius = -1;
+    w->align = ALIGN_STRETCH;
+    if (kind == K_HSTACK || kind == K_TITLEBAR) { w->align = ALIGN_CENTER; }
+    if (kind == K_CARD) { w->pt = 16; w->pr = 16; w->pb = 16; w->pl = 16; w->gap = 12; }
+    if (kind == K_VSTACK || kind == K_HSTACK || kind == K_TITLEBAR) { w->gap = 8; }
+    if (kind == K_GRID) { w->gap = 12; w->cols = 2; }
+    if (kind == K_SPACER) { w->grow = 1; }
+    if (kind == K_MODAL) { w->pt = 20; w->pr = 22; w->pb = 20; w->pl = 22; w->gap = 12; w->fw = 420; w->flags = F_OVERLAY | F_HIDDEN; w->enter = EN_POP; }
+    if (kind == K_ACCORD) { w->gap = 8; w->pl = 16; w->pr = 16; w->pb = 14; }
+    w->tgl = -1; w->dval = -1; w->ind_x = -1; w->scroll_t = -1;
+    w->enter = g_default_enter;
+    if (g_started == 0) { w->enter_delay = su_min(id * 16, 480); }
+    w_last = id;
+    return id;
+}
+
+fn su_attach(parent: int, id: int) {
+    if (parent == 0) { return; }
+    let p = &wp[parent];
+    let c = &wp[id];
+    c->parent = parent;
+    c->prev = p->last;
+    c->next = 0;
+    if (p->last != 0) { wp[p->last].next = id; } else { p->first = id; }
+    p->last = id;
+    g_dirty_layout = 1;
+}
+
+fn su_detach(id: int) {
+    let c = &wp[id];
+    let p = c->parent;
+    if (p == 0) { return; }
+    if (c->prev != 0) { wp[c->prev].next = c->next; } else { wp[p].first = c->next; }
+    if (c->next != 0) { wp[c->next].prev = c->prev; } else { wp[p].last = c->prev; }
+    c->parent = 0; c->prev = 0; c->next = 0;
+    g_dirty_layout = 1;
+}
+
+/// create a widget inside the current container
+fn su_leaf(kind: int) -> int {
+    let id = su_new(kind);
+    if (id == 0) { return 0; }
+    su_attach(w_cur, id);
+    return id;
+}
+
+fn su_push(id: int) {
+    if (w_sp < 64) { w_stack[w_sp] = w_cur; w_sp++; }
+    w_cur = id;
+}
+
+/// closes the container opened by the last ui_vstack / ui_hstack / ui_card / ...
+fn ui_end() {
+    if (w_sp > 0) { w_sp--; w_cur = w_stack[w_sp]; }
+}
+
+// ------------------------------------------------------------------ containers
+
+fn ui_vstack(gap: int) -> int { let id = su_leaf(K_VSTACK); wp[id].gap = gap; su_push(id); return id; }
+fn ui_hstack(gap: int) -> int { let id = su_leaf(K_HSTACK); wp[id].gap = gap; su_push(id); return id; }
+fn ui_zstack() -> int { let id = su_leaf(K_ZSTACK); su_push(id); return id; }
+fn ui_grid(cols: int, gap: int) -> int { let id = su_leaf(K_GRID); wp[id].cols = su_max(1, cols); wp[id].gap = gap; su_push(id); return id; }
+fn ui_scroll() -> int { let id = su_leaf(K_SCROLL); wp[id].gap = 8; wp[id].grow = 1; su_push(id); return id; }
+fn ui_card() -> int { let id = su_leaf(K_CARD); su_push(id); return id; }
+fn ui_accordion(title: *u8, open: bool) -> int {
+    let id = su_leaf(K_ACCORD);
+    wp[id].text = su_str_dup(title);
+    if (open) { wp[id].flags = wp[id].flags | F_OPEN; }
+    su_push(id);
+    return id;
+}
+
+/// a dialog (hidden until ui_show); it lives above everything else
+fn ui_modal(title: *u8) -> int {
+    let id = su_new(K_MODAL);
+    su_attach(w_root, id);
+    wp[id].text = su_str_dup(title);
+    su_push(id);
+    return id;
+}
+
+// ------------------------------------------------------------------ leaves
+
+fn ui_spacer() -> int { return su_leaf(K_SPACER); }
+fn ui_divider() -> int { return su_leaf(K_DIVIDER); }
+
+fn ui_text_kind(text: *u8, variant: int) -> int {
+    let id = su_leaf(K_LABEL);
+    wp[id].text = su_str_dup(text);
+    wp[id].variant = variant;
+    if (variant == V_CAPTION || variant == V_OVERLINE) { wp[id].tone = TONE_MUTED; }
+    return id;
+}
+fn ui_label(text: *u8) -> int { return ui_text_kind(text, V_BODY); }
+fn ui_heading(text: *u8) -> int { return ui_text_kind(text, V_HEADING); }
+fn ui_title(text: *u8) -> int { return ui_text_kind(text, V_TITLE); }
+fn ui_caption(text: *u8) -> int { return ui_text_kind(text, V_CAPTION); }
+fn ui_mono(text: *u8) -> int { return ui_text_kind(text, V_MONO); }
+fn ui_overline(text: *u8) -> int { return ui_text_kind(text, V_OVERLINE); }
+fn ui_display(text: *u8) -> int { return ui_text_kind(text, V_DISPLAY); }
+
+/// a paragraph that wraps to the width it is given
+fn ui_paragraph(text: *u8) -> int {
+    let id = ui_text_kind(text, V_BODY);
+    wp[id].flags = wp[id].flags | F_WRAP;
+    wp[id].tone = TONE_MUTED;
+    return id;
+}
+
+fn ui_icon(name: *u8, size: int) -> int {
+    let id = su_leaf(K_ICON);
+    wp[id].icon = su_str_dup(name);
+    wp[id].fsize = size > 0 ? size : 20;
+    return id;
+}
+
+fn ui_button(text: *u8) -> int {
+    let id = su_leaf(K_BUTTON);
+    wp[id].text = su_str_dup(text);
+    return id;
+}
+
+fn ui_button_icon(text: *u8, icon: *u8) -> int {
+    let id = ui_button(text);
+    wp[id].icon = su_str_dup(icon);
+    return id;
+}
+
+fn ui_icon_button(icon: *u8) -> int {
+    let id = su_leaf(K_ICONBTN);
+    wp[id].icon = su_str_dup(icon);
+    wp[id].variant = B_GHOST;
+    return id;
+}
+
+fn ui_checkbox(text: *u8, checked: bool) -> int {
+    let id = su_leaf(K_CHECK);
+    wp[id].text = su_str_dup(text);
+    if (checked) { wp[id].flags = wp[id].flags | F_CHECKED; }
+    return id;
+}
+
+/// radio buttons with the same `group` number (and parent) exclude each other
+fn ui_radio(text: *u8, group: int, checked: bool) -> int {
+    let id = su_leaf(K_RADIO);
+    wp[id].text = su_str_dup(text);
+    wp[id].group = group;
+    if (checked) { wp[id].flags = wp[id].flags | F_CHECKED; }
+    return id;
+}
+
+fn ui_switch(text: *u8, on: bool) -> int {
+    let id = su_leaf(K_SWITCH);
+    wp[id].text = su_str_dup(text);
+    if (on) { wp[id].flags = wp[id].flags | F_CHECKED; }
+    return id;
+}
+
+fn ui_slider(vmin: int, vmax: int, value: int) -> int {
+    let id = su_leaf(K_SLIDER);
+    wp[id].vmin = vmin; wp[id].vmax = vmax; wp[id].value = su_clamp(value, vmin, vmax);
+    wp[id].grow = 1;
+    return id;
+}
+
+/// value 0..100; a negative value shows an indeterminate (sliding) bar
+fn ui_progress(value: int) -> int { let id = su_leaf(K_PROGRESS); wp[id].value = value; return id; }
+fn ui_ring(value: int, size: int) -> int { let id = su_leaf(K_RING); wp[id].value = value; wp[id].fsize = size > 0 ? size : 64; return id; }
+fn ui_spinner(size: int) -> int { let id = su_leaf(K_SPINNER); wp[id].fsize = size > 0 ? size : 24; return id; }
+
+fn ui_input(placeholder: *u8) -> int {
+    let id = su_leaf(K_INPUT);
+    wp[id].text = su_str_dup("");
+    wp[id].text2 = su_str_dup(placeholder);
+    wp[id].grow = 1;
+    return id;
+}
+
+/// a multi-line text area (soft-wrapped, scrolls): rows = visible lines.  Enter inserts a line break.
+fn ui_textarea(placeholder: *u8, rows: int) -> int {
+    let id = ui_input(placeholder);
+    wp[id].flags = wp[id].flags | F_MULTI;
+    wp[id].value = rows > 0 ? rows : 4;
+    wp[id].grow = 0;
+    return id;
+}
+
+fn ui_password(placeholder: *u8) -> int {
+    let id = ui_input(placeholder);
+    wp[id].flags = wp[id].flags | F_PASSWORD;
+    return id;
+}
+
+/// items separated by '|':  ui_tabs("Overview|Logs|Settings", 0)
+fn ui_tabs(items: *u8, sel: int) -> int {
+    let id = su_leaf(K_TABS);
+    wp[id].text = su_str_dup(items);
+    wp[id].sel = sel;
+    return id;
+}
+
+fn ui_select(items: *u8, sel: int) -> int {
+    let id = su_leaf(K_SELECT);
+    wp[id].text = su_str_dup(items);
+    wp[id].sel = sel;
+    return id;
+}
+
+fn ui_badge(text: *u8, tone: int) -> int {
+    let id = su_leaf(K_BADGE);
+    wp[id].text = su_str_dup(text);
+    wp[id].tone = tone;
+    return id;
+}
+
+fn ui_chip(text: *u8) -> int { let id = su_leaf(K_CHIP); wp[id].text = su_str_dup(text); return id; }
+
+fn ui_avatar(initials: *u8, size: int) -> int {
+    let id = su_leaf(K_AVATAR);
+    wp[id].text = su_str_dup(initials);
+    wp[id].fsize = size > 0 ? size : 40;
+    return id;
+}
+
+/// custom drawing: `markup` is raw SVG in a w x h box (local coordinates 0..w, 0..h). It is NOT escaped.
+fn ui_svg(markup: *u8, w: int, h: int) -> int {
+    let id = su_leaf(K_SVG);
+    wp[id].text = su_str_dup(markup);
+    wp[id].fw = w; wp[id].fh = h;
+    return id;
+}
+
+fn ui_bars(w: int, h: int) -> int { let id = su_leaf(K_BARS); wp[id].fw = w; wp[id].fh = h; return id; }
+fn ui_lines(w: int, h: int) -> int { let id = su_leaf(K_LINES); wp[id].fw = w; wp[id].fh = h; return id; }
+fn ui_donut(size: int) -> int { let id = su_leaf(K_DONUT); wp[id].fw = size; wp[id].fh = size; return id; }
+
+/// a message that fades after `ms`; kind is a TONE_*
+fn ui_toast(text: *u8, tone: int, ms: int) -> int {
+    let id = su_new(K_TOAST);
+    su_attach(w_root, id);
+    wp[id].text = su_str_dup(text);
+    wp[id].tone = tone;
+    wp[id].flags = F_OVERLAY;
+    wp[id].enter = EN_RISE;
+    wp[id].value = su_now_ms() + ms;
+    wp[id].t_enter = ui_now();
+    return id;
+}
+
+// ------------------------------------------------------------------ setters (every one takes the widget id)
+
+fn ui_set_text(id: int, s: *u8) {
+    wp[id].text = su_set_str(wp[id].text, s);
+    if (wp[id].kind == K_INPUT) { wp[id].caret = strlen(wp[id].text); wp[id].sela = 0; wp[id].ed_sc = 0; }      // the caret goes to the end of the new text
+    g_dirty_layout = 1;
+}
+fn ui_set_text2(id: int, s: *u8) { wp[id].text2 = su_set_str(wp[id].text2, s); }
+fn ui_set_icon(id: int, s: *u8) { wp[id].icon = su_set_str(wp[id].icon, s); }
+fn ui_tooltip(id: int, s: *u8) { wp[id].tip = su_set_str(wp[id].tip, s); }
+fn ui_set_value(id: int, v: int) { wp[id].value = v; }
+fn ui_set_range(id: int, lo: int, hi: int) { wp[id].vmin = lo; wp[id].vmax = hi; wp[id].value = su_clamp(wp[id].value, lo, hi); }
+fn ui_set_selected(id: int, i: int) { wp[id].sel = i; }
+fn ui_on_click(id: int, f: fn(int)) { wp[id].on_click = f; }
+fn ui_on_change(id: int, f: fn(int)) { wp[id].on_change = f; }
+fn ui_user(id: int, v: int) { wp[id].user = v; }
+fn ui_size(id: int, w: int, h: int) { wp[id].fw = w; wp[id].fh = h; g_dirty_layout = 1; }
+fn ui_width(id: int, w: int) { wp[id].fw = w; g_dirty_layout = 1; }
+fn ui_height(id: int, h: int) { wp[id].fh = h; g_dirty_layout = 1; }
+fn ui_grow(id: int, g: int) { wp[id].grow = g; g_dirty_layout = 1; }
+fn ui_pad(id: int, p: int) { wp[id].pt = p; wp[id].pr = p; wp[id].pb = p; wp[id].pl = p; g_dirty_layout = 1; }
+fn ui_pad4(id: int, t: int, r: int, b: int, l: int) { wp[id].pt = t; wp[id].pr = r; wp[id].pb = b; wp[id].pl = l; g_dirty_layout = 1; }
+fn ui_gap(id: int, g: int) { wp[id].gap = g; g_dirty_layout = 1; }
+fn ui_align(id: int, a: int) { wp[id].align = a; g_dirty_layout = 1; }
+fn ui_justify(id: int, j: int) { wp[id].justify = j; g_dirty_layout = 1; }
+fn ui_self_align(id: int, a: int) { wp[id].selfa = a + 1; g_dirty_layout = 1; }
+fn ui_radius(id: int, r: int) { wp[id].radius = r; }
+fn ui_variant(id: int, v: int) { wp[id].variant = v; g_dirty_layout = 1; }
+fn ui_tone(id: int, t: int) { wp[id].tone = t; }
+fn ui_color(id: int, rgb: int) { wp[id].color = rgb; }
+fn ui_font_size(id: int, px: int) { wp[id].fsize = px; g_dirty_layout = 1; }
+fn ui_bold(id: int) { wp[id].flags = wp[id].flags | F_BOLD; g_dirty_layout = 1; }
+fn ui_flat(id: int) { wp[id].flags = wp[id].flags | F_FLAT; }
+fn ui_wrap(id: int) { wp[id].flags = wp[id].flags | F_WRAP; g_dirty_layout = 1; }
+fn ui_enter(id: int, preset: int, delay_ms: int) { wp[id].enter = preset; wp[id].enter_delay = delay_ms; }
+fn ui_loop(id: int, preset: int) { wp[id].loop = preset; }
+fn ui_play(id: int, preset: int) { wp[id].play = preset; wp[id].play_seq++; wp[id].play_t = ui_now(); }
+
+fn ui_set_flag(id: int, flag: int, on: bool) {
+    if (on) { wp[id].flags = wp[id].flags | flag; } else { wp[id].flags = wp[id].flags & (~flag); }
+    g_dirty_layout = 1;
+}
+fn ui_enable(id: int, on: bool) { ui_set_flag(id, F_DISABLED, !on); }
+fn ui_show(id: int) { ui_set_flag(id, F_HIDDEN, false); wp[id].t_enter = ui_now(); }
+fn ui_hide(id: int) { ui_set_flag(id, F_HIDDEN, true); }
+fn ui_set_visible(id: int, on: bool) { ui_set_flag(id, F_HIDDEN, !on); }
+
+fn ui_set_checked(id: int, on: bool) {
+    let w = &wp[id];
+    if (on) {
+        w->flags = w->flags | F_CHECKED;
+        if (w->kind == K_RADIO && w->parent != 0) {
+            var c = wp[w->parent].first;
+            while (c != 0) {
+                if (c != id && wp[c].kind == K_RADIO && wp[c].group == w->group) { wp[c].flags = wp[c].flags & (~F_CHECKED); }
+                c = wp[c].next;
+            }
+        }
+    } else { w->flags = w->flags & (~F_CHECKED); }
+}
+
+/// copy values into a chart (bars / lines / donut)
+fn ui_chart_data(id: int, vals: *int, n: int) {
+    let w = &wp[id];
+    if (w->data != null) { free(w->data); }
+    w->data = alloc(8 * (n + 1)) as *int;
+    for (i in 0..n) { w->data[i] = vals[i]; }
+    w->ndata = n;
+}
+
+/// "Mon|Tue|Wed" under the bars / points, or the segment names of a donut
+fn ui_chart_labels(id: int, labels: *u8) { wp[id].text2 = su_set_str(wp[id].text2, labels); }
+
+// ------------------------------------------------------------------ getters
+
+fn ui_text(id: int) -> *u8 { return wp[id].text; }
+fn ui_value(id: int) -> int { return wp[id].value; }
+fn ui_checked(id: int) -> bool { return (wp[id].flags & F_CHECKED) != 0; }
+fn ui_selected(id: int) -> int { return wp[id].sel; }
+fn ui_is_enabled(id: int) -> bool { return (wp[id].flags & F_DISABLED) == 0; }
+fn ui_is_visible(id: int) -> bool { return (wp[id].flags & F_HIDDEN) == 0; }
+fn ui_user_of(id: int) -> int { return wp[id].user; }
+fn ui_parent(id: int) -> int { return wp[id].parent; }
+fn ui_first_child(id: int) -> int { return wp[id].first; }
+fn ui_next_sibling(id: int) -> int { return wp[id].next; }
+fn ui_last() -> int { return w_last; }
+fn ui_root() -> int { return w_root; }
+fn ui_width_px() -> int { return g_w; }
+fn ui_height_px() -> int { return g_h; }
+fn ui_focus(id: int) { g_focus = id; }
+fn ui_quit() { g_quit = 1; }
+/// the entrance animation every new widget gets (EN_NONE to turn it off)
+fn ui_default_enter(preset: int) { g_default_enter = preset; }
+fn ui_on_key(f: fn(*u8, int)) { g_on_key = f; }
+fn ui_on_resize(f: fn(int, int)) { g_on_resize = f; }
+
+// ------------------------------------------------------------------ removing
+
+fn su_free_widget(id: int) {
+    let w = &wp[id];
+    if (w->text != null) { free(w->text); w->text = null; }
+    if (w->text2 != null) { free(w->text2); w->text2 = null; }
+    if (w->icon != null) { free(w->icon); w->icon = null; }
+    if (w->tip != null) { free(w->tip); w->tip = null; }
+    if (w->data != null) { free(w->data); w->data = null; }
+    w->alive = 0;
+    w->on_click = null;
+    w->on_change = null;
+    if (g_focus == id) { g_focus = 0; }
+}
+
+fn su_kill(id: int) {
+    var c = wp[id].first;
+    while (c != 0) {
+        let nx = wp[c].next;
+        su_kill(c);
+        c = nx;
+    }
+    su_free_widget(id);
+}
+
+/// removes a widget and everything inside it
+fn ui_remove(id: int) {
+    if (id == 0 || id == w_root || wp[id].alive == 0) { return; }
+    su_detach(id);
+    su_kill(id);
+    g_dirty_layout = 1;
+}
+
+/// removes everything inside a container
+fn ui_clear(id: int) {
+    var c = wp[id].first;
+    while (c != 0) {
+        let nx = wp[c].next;
+        su_detach(c);
+        su_kill(c);
+        c = nx;
+    }
+    wp[id].first = 0; wp[id].last = 0;
+    g_dirty_layout = 1;
+}
+
+/// start building inside an existing container (e.g. to fill a list after the first render)
+fn ui_begin(id: int) { su_push(id); }
+
+// ------------------------------------------------------------------ items of "A|B|C" strings
+
+fn su_item_count(s: *u8) -> int {
+    if (s == null || s[0] == 0) { return 0; }
+    var n = 1;
+    var i = 0;
+    while (s[i] != 0) { if (s[i] == '|') { n++; } i++; }
+    return n;
+}
+
+/// byte range of item k: returns the start, writes the length to *len
+fn su_item(s: *u8, k: int, len: *int) -> int {
+    var i = 0;
+    var cur = 0;
+    var start = 0;
+    while (true) {
+        if (s[i] == '|' || s[i] == 0) {
+            if (cur == k) { *len = i - start; return start; }
+            if (s[i] == 0) { break; }
+            cur++;
+            start = i + 1;
+        }
+        i++;
+    }
+    *len = 0;
+    return 0;
+}

@@ -1,0 +1,48 @@
+// GPU renderer: opens a real window and compares the GPU picture with the software rasterizer.  Skipped (and green) when there
+// is no display or no OpenGL; SMOKE_UI_GPU=force lets it run on a software OpenGL driver such as Mesa's llvmpipe.
+import "../smoke_ui.kc";
+import "check.kc";
+
+fn grab_cpu(buf: *u32) {
+    gpu_on = 0;
+    ui_render_frame();
+    memcpy(buf as *u8, gfx_px as *u8, gfx_w * gfx_h * 4);
+}
+
+fn main() -> int {
+    ui_init("gpu", 420, 320);
+    ui_heading("GPU vs CPU");
+    ui_paragraph("The same scene through both renderers.");
+    ui_progress(60);
+    ui_button_icon("Go", "zap");
+    ui_ring(70, 64);
+    if (!ui_open()) { printf("gpu: no display, skipped\n"); return 0; }
+    if (!gpu_on) {
+        let why = ui_gpu_reason();
+        printf("gpu: no usable GPU renderer (%s), skipped\n", why != null ? why : "?");
+        ui_close();
+        return 0;
+    }
+    ui_set_clock(4000);
+    ui_render_frame();                                              // GPU (read back into gfx_px)
+    let n = gfx_w * gfx_h;
+    let gpu_img = alloc(n * 4) as *u32;
+    memcpy(gpu_img as *u8, gfx_px as *u8, n * 4);
+    let cpu_img = alloc(n * 4) as *u32;
+    grab_cpu(cpu_img);
+    var bad = 0; var sum = 0;
+    for (i in 0..n) {
+        let a = gpu_img[i] as int; let b = cpu_img[i] as int;
+        var d = 0;
+        for (c in 0..3) { let da = su_abs(((a >> (c * 8)) & 255) - ((b >> (c * 8)) & 255)); if (da > d) { d = da; } }
+        sum = sum + d;
+        if (d > 64) { bad++; }
+    }
+    printf("gpu: mean channel difference %d/1000, %d pixels differ by more than 64\n", sum * 1000 / n, bad);
+    check(bad * 1000 < n, "the GPU picture matches the CPU picture (under 0.1 percent of pixels differ visibly)");
+    check(sum * 100 / n < 200, "the average difference is tiny");
+    check(su_str_eq(ui_render_path(), "CPU (software rasterizer)"), "after dropping to the CPU the path says so");
+    ui_close();
+    if (t_fail == 0) { printf("gpu: %d checks passed\n", t_n); }
+    return t_done();
+}

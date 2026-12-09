@@ -1,0 +1,377 @@
+// ui/layout.kc -- flex-style layout: ints only, two passes.
+//   su_measure(id, maxw)   bottom-up: preferred size (pw, ph), text wrapped to the width on offer
+//   su_arrange(id, ...)    top-down: final rectangle (x, y, w, h) of every widget, absolute in the window
+// Containers: vstack, hstack, zstack, grid (equal columns), scroll (vertical), card, accordion, modal.
+
+fn su_vis(c: int) -> bool { return wp[c].alive != 0 && (wp[c].flags & F_HIDDEN) == 0; }
+
+fn su_is_container(k: int) -> bool {
+    return k == K_VSTACK || k == K_HSTACK || k == K_ZSTACK || k == K_GRID || k == K_SCROLL || k == K_CARD || k == K_ACCORD || k == K_MODAL || k == K_TITLEBAR;
+}
+
+/// font size, bold and line height of a label
+fn su_label_style(w: *W, size: *int, bold: *int, lh: *int) {
+    var s = 14; var b = 0; var l = 20;
+    let v = w->variant;
+    if (v == V_HEADING) { s = 24; b = 1; l = 30; }
+    else if (v == V_TITLE) { s = 17; b = 1; l = 24; }
+    else if (v == V_CAPTION) { s = 12; l = 16; }
+    else if (v == V_MONO) { s = 13; l = 18; }
+    else if (v == V_OVERLINE) { s = 11; b = 1; l = 14; }
+    else if (v == V_DISPLAY) { s = 40; b = 1; l = 46; }
+    if (w->fsize > 0) { s = w->fsize; l = (s * 143) / 100; }
+    if ((w->flags & F_BOLD) != 0) { b = 1; }
+    *size = s; *bold = b; *lh = l;
+}
+
+/// children that take part in normal flow
+fn su_flow(c: int) -> bool { return su_vis(c) && (wp[c].flags & F_OVERLAY) == 0; }
+
+/// does this child fill the cross axis by default?
+fn su_stretchable(k: int) -> bool {
+    return su_is_container(k) || k == K_INPUT || k == K_SLIDER || k == K_PROGRESS || k == K_DIVIDER || k == K_SELECT
+        || k == K_TABS || k == K_LABEL || k == K_BARS || k == K_LINES;
+}
+
+fn su_child_align(p: *W, c: *W) -> int {
+    if (c->selfa > 0) { return c->selfa - 1; }
+    if (c->grow > 0 && su_is_container(c->kind)) { return ALIGN_STRETCH; }       // growing columns / panels fill the cross axis
+    if (p->align == ALIGN_FILL) { return ALIGN_STRETCH; }
+    if (p->align == ALIGN_STRETCH) { return su_stretchable(c->kind) ? ALIGN_STRETCH : ALIGN_START; }
+    return p->align;
+}
+
+fn su_top_inset(w: *W) -> int {
+    if (w->kind == K_ACCORD) { return 44; }
+    if (w->kind == K_MODAL) { return 36; }
+    return 0;
+}
+
+fn su_measure(id: int, maxw: int) {
+    let w = &wp[id];
+    w->pw = 0; w->ph = 0;
+    if (!su_vis(id)) { return; }
+    let k = w->kind;
+    var size = 14; var bold = 0; var lh = 20;
+
+    if (k == K_LABEL) {
+        su_label_style(w, &size, &bold, &lh);
+        let tw = text_width(w->text, size, bold != 0);
+        if ((w->flags & F_WRAP) != 0 && maxw > 0 && tw > maxw) {
+            var st: int[64]; var ln: int[64];
+            let n = text_wrap(w->text, size, bold != 0, maxw, &st[0], &ln[0], 64);
+            w->pw = maxw; w->ph = n * lh;
+        } else {
+            w->pw = tw; w->ph = lh;
+            if (w->text != null) {
+                // explicit newlines
+                var nl = 1; var i = 0;
+                while (w->text[i] != 0) { if (w->text[i] == 10) { nl++; } i++; }
+                w->ph = nl * lh;
+            }
+        }
+    } else if (k == K_ICON) { w->pw = w->fsize; w->ph = w->fsize; }
+    else if (k == K_BUTTON) {
+        let tw = text_width(w->text, 14, true);
+        let has_icon = w->icon != null;
+        if (tw == 0 && has_icon) { w->pw = 38; }
+        else { w->pw = tw + 32 + (has_icon ? 28 : 0); }
+        w->ph = 38;
+    }
+    else if (k == K_ICONBTN) { w->pw = 36; w->ph = 36; if (w->fsize > 0) { w->pw = w->fsize + 16; w->ph = w->pw; } }
+    else if (k == K_CHECK || k == K_RADIO) { w->pw = 18 + (w->text != null && w->text[0] != 0 ? 10 + text_width(w->text, 14, false) : 0); w->ph = 24; }
+    else if (k == K_SWITCH) { w->pw = 38 + (w->text != null && w->text[0] != 0 ? 10 + text_width(w->text, 14, false) : 0); w->ph = 24; }
+    else if (k == K_SLIDER) { w->pw = 160; w->ph = 24; }
+    else if (k == K_PROGRESS) { w->pw = 160; w->ph = 8; }
+    else if (k == K_RING || k == K_SPINNER || k == K_AVATAR) { w->pw = w->fsize; w->ph = w->fsize; }
+    else if (k == K_INPUT) { w->pw = 200; w->ph = (w->flags & F_MULTI) != 0 ? w->value * 20 + 18 : 38; }
+    else if (k == K_TABS) {
+        var tot = 0;
+        for (i in 0..su_item_count(w->text)) { var l = 0; let s = su_item(w->text, i, &l); tot = tot + text_width_n(w->text + s, l, 14, true) + 28; }
+        w->pw = tot; w->ph = 40;
+    }
+    else if (k == K_SELECT) {
+        var mx = 0;
+        for (i in 0..su_item_count(w->text)) { var l = 0; let s = su_item(w->text, i, &l); mx = su_max(mx, text_width_n(w->text + s, l, 14, false)); }
+        w->pw = su_max(140, mx + 56); w->ph = 38;
+    }
+    else if (k == K_BADGE) { w->pw = text_width(w->text, 12, true) + 18; w->ph = 22; }
+    else if (k == K_CHIP) { w->pw = text_width(w->text, 13, false) + 26 + (w->icon != null ? 22 : 0); w->ph = 30; }
+    else if (k == K_SVG) { w->pw = w->fw; w->ph = w->fh; }
+    else if (k == K_BARS || k == K_LINES) { w->pw = w->fw > 0 ? w->fw : 300; w->ph = w->fh > 0 ? w->fh : 160; }
+    else if (k == K_DONUT) { w->pw = w->fw > 0 ? w->fw : 160; w->ph = w->pw; }
+    else if (k == K_DIVIDER) {
+        let p = w->parent;
+        if (p != 0 && wp[p].kind == K_HSTACK) { w->pw = 1; w->ph = 0; } else { w->pw = 0; w->ph = 1; }
+    }
+    else if (k == K_TOAST) {
+        w->pw = text_width(w->text, 14, false) + 76; w->ph = 46;
+    }
+    else if (su_is_container(k)) { su_measure_container(id, maxw); }
+
+    if (k == K_SCROLL && w->fh == 0 && w->grow > 0) { w->ph = 0; }      // a growing scroll area takes the space that is left
+    if (k != K_TOAST) {
+        if (w->fw > 0) { w->pw = w->fw; }
+        if (w->fh > 0) { w->ph = w->fh; }
+    }
+}
+
+fn su_measure_container(id: int, maxw: int) {
+    let w = &wp[id];
+    let k = w->kind;
+    var iw = 0;
+    if (w->fw > 0) { iw = w->fw - w->pl - w->pr; }
+    else if (maxw > 0) { iw = maxw - w->pl - w->pr; }
+    if (iw < 0) { iw = 0; }
+    var n = 0; var sumw = 0; var sumh = 0; var maxcw = 0; var maxch = 0;
+    var c = w->first;
+
+    if (k == K_GRID) {
+        let cols = w->cols;
+        var colw = 0;
+        if (iw > 0) { colw = (iw - w->gap * (cols - 1)) / cols; }
+        var rowh = 0; var col = 0; var rows = 0; var mxw = 0;
+        while (c != 0) {
+            if (su_flow(c)) {
+                su_measure(c, colw);
+                rowh = su_max(rowh, wp[c].ph);
+                mxw = su_max(mxw, wp[c].pw);
+                col++;
+                if (col == cols) { sumh = sumh + rowh; rows++; rowh = 0; col = 0; }
+            }
+            c = wp[c].next;
+        }
+        if (col > 0) { sumh = sumh + rowh; rows++; }
+        if (rows > 1) { sumh = sumh + w->gap * (rows - 1); }
+        w->pw = (iw > 0 ? iw : mxw * cols + w->gap * (cols - 1)) + w->pl + w->pr;
+        w->ph = sumh + w->pt + w->pb;
+        return;
+    }
+
+    if (k == K_ACCORD && (w->flags & F_OPEN) == 0) {
+        w->pw = text_width(w->text, 15, true) + 80 + w->pl + w->pr;
+        w->ph = 44;
+        // children are hidden while closed
+        return;
+    }
+
+    while (c != 0) {
+        if (su_flow(c)) {
+            su_measure(c, iw);
+            n++;
+            sumw = sumw + wp[c].pw;
+            sumh = sumh + wp[c].ph;
+            maxcw = su_max(maxcw, wp[c].pw);
+            maxch = su_max(maxch, wp[c].ph);
+        }
+        c = wp[c].next;
+    }
+    let gaps = n > 1 ? w->gap * (n - 1) : 0;
+    let inset = su_top_inset(w);
+    if (k == K_HSTACK || k == K_TITLEBAR) {
+        w->pw = sumw + gaps + w->pl + w->pr;
+        w->ph = maxch + w->pt + w->pb;
+    } else if (k == K_ZSTACK) {
+        w->pw = maxcw + w->pl + w->pr;
+        w->ph = maxch + w->pt + w->pb;
+    } else {
+        w->pw = maxcw + w->pl + w->pr;
+        w->ph = sumh + gaps + w->pt + w->pb + inset;
+    }
+    if (k == K_ACCORD) { w->pw = su_max(w->pw, text_width(w->text, 15, true) + 80 + w->pl + w->pr); w->ph = w->ph + 0; }
+    if (k == K_MODAL) { w->pw = su_max(w->pw, 280); }
+    if (k == K_SCROLL) { w->content_h = sumh + gaps + w->pt + w->pb; }
+}
+
+/// final rectangle of a widget and (recursively) of its children
+fn su_arrange(id: int, x: int, y: int, w: int, h: int, clip: int) {
+    let me = &wp[id];
+    me->x = x; me->y = y; me->w = w; me->h = h; me->clip = clip;
+    let k = me->kind;
+    if (!su_is_container(k)) { return; }
+    if (k == K_ACCORD && (me->flags & F_OPEN) == 0) { return; }
+
+    let inset = su_top_inset(me);
+    let ix = x + me->pl;
+    let iy = y + me->pt + inset;
+    let iw = w - me->pl - me->pr;
+    let ih = h - me->pt - me->pb - inset;
+    var childclip = clip;
+
+    if (k == K_GRID) {
+        let cols = me->cols;
+        let colw = (iw - me->gap * (cols - 1)) / cols;
+        var c = me->first;
+        var col = 0;
+        var cy = iy;
+        var rowh = 0;
+        var first = me->first;
+        // two passes per row: find the row height, then place
+        while (first != 0) {
+            rowh = 0;
+            var cnt = 0;
+            c = first;
+            while (c != 0 && cnt < cols) {
+                if (su_flow(c)) { su_measure(c, colw); rowh = su_max(rowh, wp[c].ph); cnt++; }
+                c = wp[c].next;
+            }
+            if (cnt == 0) { break; }
+            c = first;
+            col = 0;
+            while (c != 0 && col < cnt) {
+                if (su_flow(c)) {
+                    su_arrange(c, ix + col * (colw + me->gap), cy, colw, rowh, clip);
+                    col++;
+                }
+                c = wp[c].next;
+            }
+            cy = cy + rowh + me->gap;
+            first = c;
+        }
+        return;
+    }
+
+    if (k == K_ZSTACK) {
+        var c = me->first;
+        while (c != 0) {
+            if (su_flow(c)) {
+                su_measure(c, iw);
+                let cw = wp[c].pw;
+                let ch = wp[c].ph;
+                let a = su_child_align(me, &wp[c]);
+                var rw = cw; var rh = ch; var rx = ix; var ry = iy;
+                if (a == ALIGN_STRETCH) { rw = iw; rh = ih; }
+                else if (a == ALIGN_CENTER) { rx = ix + (iw - cw) / 2; ry = iy + (ih - ch) / 2; }
+                else if (a == ALIGN_END) { rx = ix + iw - cw; ry = iy + ih - ch; }
+                su_arrange(c, rx, ry, rw, rh, clip);
+            }
+            c = wp[c].next;
+        }
+        return;
+    }
+
+    let horizontal = k == K_HSTACK || k == K_TITLEBAR;
+    var scroll_off = 0;
+    var main_in = horizontal ? iw : ih;
+    if (k == K_SCROLL) {
+        childclip = id;
+        su_measure(id, w);
+        main_in = me->content_h;                  // children are laid out at natural height
+        let maxs = su_max(0, me->content_h - h);
+        me->scroll = su_clamp(me->scroll, 0, maxs);
+        scroll_off = me->scroll;
+    }
+
+    // pass 1: base sizes, growth
+    var n = 0; var base_sum = 0; var grow_sum = 0; var shrink_sum = 0;
+    var c = me->first;
+    while (c != 0) {
+        if (su_flow(c)) {
+            let cc = &wp[c];
+            su_measure(c, iw);
+            n++;
+            base_sum = base_sum + su_basis(cc, horizontal);
+            if (horizontal && su_shrinkable(cc) && cc->grow == 0) { shrink_sum = shrink_sum + cc->pw; }
+            if (k != K_SCROLL) { grow_sum = grow_sum + cc->grow; }
+        }
+        c = wp[c].next;
+    }
+    let gaps = n > 1 ? me->gap * (n - 1) : 0;
+    var free = (k == K_SCROLL ? 0 : main_in) - base_sum - gaps;
+    if (k == K_SCROLL) { free = 0; }
+    var lead = 0; var between = 0;
+    if (free > 0 && grow_sum == 0) {
+        if (me->justify == JUST_CENTER) { lead = free / 2; }
+        else if (me->justify == JUST_END) { lead = free; }
+        else if (me->justify == JUST_BETWEEN && n > 1) { between = free / (n - 1); }
+        else if (me->justify == JUST_AROUND && n > 0) { between = free / n; lead = between / 2; }
+    }
+
+    // pass 2: place
+    var pos = (horizontal ? ix : iy) + lead - (k == K_SCROLL ? scroll_off : 0);
+    var given = 0;
+    var gi = 0;
+    c = me->first;
+    while (c != 0) {
+        if (su_flow(c)) {
+            let cc = &wp[c];
+            var msize = su_basis(cc, horizontal);
+            if (free < 0 && horizontal && su_shrinkable(cc) && cc->grow == 0 && shrink_sum > 0) { msize = msize + free * cc->pw / shrink_sum; if (msize < 24) { msize = 24; } }
+            if (free > 0 && grow_sum > 0 && cc->grow > 0) {
+                // distribute exactly: the last growing child takes the remainder
+                var share = free * cc->grow / grow_sum;
+                msize = msize + share;
+                given = given + share;
+            }
+            let a = su_child_align(me, cc);
+            var cross_in = horizontal ? ih : iw;
+            var csize = horizontal ? cc->ph : cc->pw;
+            var fixed_cross = horizontal ? cc->fh > 0 : cc->fw > 0;
+            if (a == ALIGN_STRETCH && !fixed_cross) { csize = cross_in; }
+            else if (csize > cross_in && cross_in > 0 && !horizontal) { csize = cross_in; }
+            var cpos = horizontal ? iy : ix;
+            if (a == ALIGN_CENTER) { cpos = cpos + (cross_in - csize) / 2; }
+            else if (a == ALIGN_END) { cpos = cpos + cross_in - csize; }
+            if (horizontal) {
+                // a wrapped label re-measures at the width it really gets
+                if (cc->kind == K_LABEL || su_is_container(cc->kind)) { su_measure(c, msize); }
+                su_arrange(c, pos, cpos, msize, csize, childclip);
+            } else {
+                if (cc->kind == K_LABEL || su_is_container(cc->kind)) {
+                    su_measure(c, csize);
+                    if (k != K_SCROLL && free >= 0 && cc->grow == 0) { msize = cc->ph; }
+                    else if (cc->grow == 0) { msize = cc->ph; }
+                }
+                su_arrange(c, cpos, pos, csize, msize, childclip);
+            }
+            pos = pos + msize + me->gap + between;
+            gi++;
+        }
+        c = wp[c].next;
+    }
+}
+
+/// main-axis starting size: growing containers in a row start from 0 (flex-basis 0) so columns split the space evenly
+fn su_basis(c: *W, horizontal: bool) -> int {
+    if (horizontal && c->grow > 0 && su_is_container(c->kind)) { return 0; }
+    return horizontal ? c->pw : c->ph;
+}
+
+fn su_shrinkable(c: *W) -> bool {
+    return su_is_container(c->kind) || c->kind == K_LABEL || c->kind == K_INPUT || c->kind == K_SELECT || c->kind == K_SLIDER || c->kind == K_PROGRESS;
+}
+
+/// toasts stack up from the bottom centre; modals are centred
+fn su_arrange_overlays() {
+    var ty = g_h - 24;
+    var c = wp[w_root].first;
+    while (c != 0) {
+        let cc = &wp[c];
+        if (su_vis(c) && (cc->flags & F_OVERLAY) != 0) {
+            if (cc->kind == K_MODAL) {
+                var mw = cc->fw > 0 ? cc->fw : 420;
+                mw = su_min(mw, g_w - 32);
+                cc->fw = cc->fw > 0 ? cc->fw : 420;
+                su_measure(c, mw);
+                var mh = cc->ph;
+                mh = su_min(mh, g_h - 32);
+                su_arrange(c, (g_w - mw) / 2, (g_h - mh) / 2, mw, mh, 0);
+            } else if (cc->kind == K_TOAST) {
+                su_measure(c, 0);
+                ty = ty - cc->ph;
+                su_arrange(c, (g_w - cc->pw) / 2, ty, cc->pw, cc->ph, 0);
+                ty = ty - 10;
+            }
+        }
+        c = cc->next;
+    }
+}
+
+fn su_layout() {
+    let r = &wp[w_root];
+    r->fw = 0; r->fh = 0;
+    su_measure(w_root, g_w);
+    su_arrange(w_root, 0, 0, g_w, g_h, 0);
+    su_arrange_overlays();
+    g_dirty_layout = 0;
+}

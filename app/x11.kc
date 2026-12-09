@@ -1,0 +1,938 @@
+// app/x11.kc -- Linux window backend: the X11 wire protocol spoken directly over the Unix socket
+// (no Xlib, no libc). MIT-MAGIC-COOKIE-1 authentication, a plain 24-bit window, PutImage presentation,
+// keyboard/mouse/resize/close events, the package icon via _NET_WM_ICON.
+
+#ifdef __WINDOWS__
+#else
+
+var xfd: int = -1;
+var x_win: int; var x_gc: int; var x_root: int; var x_rid_base: int; var x_maxreq: int;
+var x_a_protocols: int; var x_a_delete: int; var x_a_netname: int; var x_a_utf8: int; var x_a_icon: int;
+var x_keymin: int; var x_per: int;
+var x_keys: int[2048];
+var x_in: u8[8192];
+var x_inn: int;
+var x_seq_ready: int;
+var x_depth: int = 24;          // depth of the window (32 for a translucent ARGB window)
+var x_visual: int;
+var x_argb: int;                // 1 = a real 32-bit ARGB window (translucency needs a compositing manager)
+var x_has_wm: int;              // a window manager is running (it handles move / resize / minimize / maximize)
+var x_shape_op: int;            // major opcode of the SHAPE extension (rounded corners without a compositor)
+var x_scr_w: int; var x_scr_h: int;
+var x_win_x: int; var x_win_y: int; var x_win_w: int; var x_win_h: int;
+var x_a_wmstate: int; var x_a_max_v: int; var x_a_max_h: int; var x_a_change_state: int; var x_a_moveresize: int;
+var x_a_motif: int; var x_a_opacity: int; var x_a_wmcheck: int;
+var x_man: int;                 // manual window drag without a window manager: 0 none, 1 move, 2 resize
+var x_man_edge: int;
+var x_man_rx: int; var x_man_ry: int;                   // pointer at the start (root coordinates)
+var x_man_x: int; var x_man_y: int; var x_man_w: int; var x_man_h: int;   // window geometry at the start
+var x_rest_x: int; var x_rest_y: int; var x_rest_w: int; var x_rest_h: int; var x_rest_ok: int;
+var x_cursor_font: int;
+var x_cursors: int[32];
+
+fn x_send(b: *u8, n: int) -> bool {
+    var done = 0;
+    while (done < n) {
+        let w = syscall(1, xfd, b + done, n - done);
+        if (w <= 0) { return false; }
+        done = done + w;
+    }
+    return true;
+}
+
+fn x_read_exact(b: *u8, n: int) -> bool {
+    var done = 0;
+    while (done < n) {
+        let r = syscall(0, xfd, b + done, n - done);
+        if (r <= 0) { return false; }
+        done = done + r;
+    }
+    return true;
+}
+
+fn p16(b: *u8, o: int, v: int) { b[o] = (v & 255) as u8; b[o + 1] = ((v >> 8) & 255) as u8; }
+fn p32(b: *u8, o: int, v: int) { p16(b, o, v & 0xFFFF); p16(b, o + 2, (v >> 16) & 0xFFFF); }
+fn g16(b: *u8, o: int) -> int { return (b[o] as int) | ((b[o + 1] as int) << 8); }
+fn g32(b: *u8, o: int) -> int { return g16(b, o) | (g16(b, o + 2) << 16); }
+fn gs16(b: *u8, o: int) -> int { let v = g16(b, o); return v >= 32768 ? v - 65536 : v; }
+
+/// a cookie from XAUTHORITY / ~/.Xauthority for display number `num` (16 bytes into out); false if none
+fn x_find_cookie(num: *u8, out: *u8) -> bool {
+    var path = su_getenv("XAUTHORITY");
+    if (path == null) {
+        let home = su_getenv("HOME");
+        if (home == null) { return false; }
+        let sb = sb_new(); sb_put(sb, home); sb_put(sb, "/.Xauthority");
+        path = sb_take(sb); sb_free(sb);
+    }
+    var n = 0;
+    let d = su_read_file(path, &n);
+    if (d == null) { return false; }
+    var i = 0;
+    var found = false;
+    while (i + 2 <= n && !found) {
+        // family(2) addrlen(2) addr numlen(2) num namelen(2) name datalen(2) data  (big endian lengths)
+        i = i + 2;
+        var l = ((d[i] as int) << 8) | (d[i + 1] as int); i = i + 2 + l;
+        let nl = ((d[i] as int) << 8) | (d[i + 1] as int); i = i + 2;
+        let numstr = d + i; i = i + nl;
+        let nml = ((d[i] as int) << 8) | (d[i + 1] as int); i = i + 2;
+        let name = d + i; i = i + nml;
+        let dl = ((d[i] as int) << 8) | (d[i + 1] as int); i = i + 2;
+        let data = d + i; i = i + dl;
+        if (nml == 18 && memcmp(name, "MIT-MAGIC-COOKIE-1", 18) == 0 && dl == 16) {
+            var same = nl == strlen(num) && memcmp(numstr, num, nl) == 0;
+            if (nl == 0) { same = true; }
+            if (same) { memcpy(out, data, 16); found = true; }
+        }
+    }
+    free(d);
+    return found;
+}
+
+fn x_intern(name: *u8) -> int {
+    let n = strlen(name);
+    let pad = (n + 3) & ~3;
+    var b: u8[96];
+    memset(&b[0], 0, 96);
+    b[0] = 16; b[1] = 0; p16(&b[0], 2, 2 + pad / 4); p16(&b[0], 4, n);
+    memcpy(&b[8], name, n);
+    x_send(&b[0], 8 + pad);
+    var rep: u8[32];
+    if (x_wait_reply(&rep[0]) != 1) { return 0; }
+    return g32(&rep[0], 8);
+}
+
+fn x_prop(win: int, prop: int, type: int, format: int, data: *u8, units: int) {
+    let bytes = units * (format / 8);
+    let pad = (bytes + 3) & ~3;
+    let b = alloc(24 + pad) as *u8;
+    memset(b, 0, 24 + pad);
+    b[0] = 18; b[1] = 0; p16(b, 2, 6 + pad / 4);
+    p32(b, 4, win); p32(b, 8, prop); p32(b, 12, type);
+    b[16] = format as u8; p32(b, 20, units);
+    memcpy(b + 24, data, bytes);
+    x_send(b, 24 + pad);
+    free(b);
+}
+
+// ---- MIT-SHM: the framebuffer lives in a System V shared-memory segment the X server maps too, so presenting a
+// frame (or just the damaged rectangle of it) copies nothing through the socket.
+var x_shm_op: int;                 // major opcode of MIT-SHM, 0 when unavailable
+var x_shm_seg: int;                // resource id of the attached segment
+var x_shm_addr: *u32;              // our mapping (the current framebuffer)
+var x_shm_serial: int;
+
+/// reads packets until the reply to the last request; events that arrive first are kept for be_poll.
+/// returns 1 on a reply (copied to out), -1 when an error packet arrived first
+fn x_wait_reply(out: *u8) -> int {
+    while (true) {
+        var pk: u8[32];
+        if (!x_read_exact(&pk[0], 32)) { return -1; }
+        let c = (pk[0] as int) & 0x7f;
+        if (c == 1) { memcpy(out, &pk[0], 32); return 1; }
+        if (c == 0) { return -1; }
+        if (x_inn + 32 <= 8192) { memcpy(&x_in[x_inn], &pk[0], 32); x_inn = x_inn + 32; }
+    }
+    return -1;
+}
+
+/// round trip: GetInputFocus. true when the server answered without an error
+fn x_sync() -> bool {
+    var rq: u8[4];
+    rq[0] = 43; rq[1] = 0; p16(&rq[0], 2, 1);
+    x_send(&rq[0], 4);
+    var rep: u8[32];
+    return x_wait_reply(&rep[0]) == 1;
+}
+
+fn x_shm_init() {
+    x_shm_op = 0;
+    let name = "MIT-SHM";
+    var b: u8[24];
+    memset(&b[0], 0, 24);
+    b[0] = 98; p16(&b[0], 2, 4); p16(&b[0], 4, 7);
+    memcpy(&b[8], name, 7);
+    x_send(&b[0], 16);
+    var rep: u8[32];
+    if (x_wait_reply(&rep[0]) != 1) { return; }
+    if (rep[8] != 0) { x_shm_op = rep[9] as int; }
+}
+
+/// a framebuffer of w*h 32-bit pixels: shared memory when MIT-SHM works, the heap otherwise
+fn be_fb_alloc(w: int, h: int) -> *u32 {
+    let n = w * h * 4;
+    if (xfd >= 0 && x_shm_op != 0) {
+        let shmid = syscall(29, 0, n, 896);                 // shmget(IPC_PRIVATE, n, IPC_CREAT | 0600)
+        if (shmid >= 0) {
+            let addr = syscall(30, shmid, 0, 0);            // shmat
+            if (addr > 0 && addr != -1) {
+                x_shm_serial++;
+                let seg = x_rid_base + 16 + x_shm_serial;
+                var at: u8[16];
+                memset(&at[0], 0, 16);
+                at[0] = x_shm_op as u8; at[1] = 1; p16(&at[0], 2, 4); p32(&at[0], 4, seg); p32(&at[0], 8, shmid); at[12] = 0;
+                x_send(&at[0], 16);
+                let ok = x_sync();
+                syscall(31, shmid, 0, 0);                   // shmctl(IPC_RMID): freed when both sides detach
+                if (ok) {
+                    memset(addr as *u8, 0, n);
+                    x_shm_seg = seg; x_shm_addr = addr as *u32;
+                    return addr as *u32;
+                }
+                syscall(67, addr);                           // shmdt
+            }
+        }
+        x_shm_op = 0;                                        // fall back for good
+    }
+    let p = alloc(n + 16) as *u32;
+    return p;
+}
+
+fn be_fb_free(p: *u32) {
+    if (p == null) { return; }
+    if (x_shm_addr != null && p == x_shm_addr) {
+        var dt: u8[8];
+        memset(&dt[0], 0, 8);
+        dt[0] = x_shm_op as u8; dt[1] = 2; p16(&dt[0], 2, 2); p32(&dt[0], 4, x_shm_seg);
+        x_send(&dt[0], 8);
+        syscall(67, p);
+        x_shm_addr = null;
+        return;
+    }
+    free(p);
+}
+
+fn x_utf8_to_latin1_ok(s: *u8) -> bool { return true; }
+
+/// sends a ClientMessage to the root window (the way applications talk to the window manager)
+fn x_client_msg(type: int, d0: int, d1: int, d2: int, d3: int, d4: int) {
+    var m: u8[44];
+    memset(&m[0], 0, 44);
+    m[0] = 25; m[1] = 0; p16(&m[0], 2, 11);          // SendEvent, length 11 words
+    p32(&m[0], 4, x_root);
+    p32(&m[0], 8, 0x180000);                          // SubstructureRedirect | SubstructureNotify
+    m[12] = 33; m[13] = 32;                           // ClientMessage, format 32
+    p32(&m[0], 16, x_win); p32(&m[0], 20, type);
+    p32(&m[0], 24, d0); p32(&m[0], 28, d1); p32(&m[0], 32, d2); p32(&m[0], 36, d3); p32(&m[0], 40, d4);
+    x_send(&m[0], 44);
+}
+
+fn x_configure(mask: int, x: int, y: int, w: int, h: int) {
+    var c: u8[32];
+    memset(&c[0], 0, 32);
+    c[0] = 12; p32(&c[0], 4, x_win); p16(&c[0], 8, mask);
+    var n = 0;
+    if ((mask & 1) != 0) { p32(&c[0], 12 + n * 4, x); n++; }
+    if ((mask & 2) != 0) { p32(&c[0], 12 + n * 4, y); n++; }
+    if ((mask & 4) != 0) { p32(&c[0], 12 + n * 4, w); n++; }
+    if ((mask & 8) != 0) { p32(&c[0], 12 + n * 4, h); n++; }
+    p16(&c[0], 2, 3 + n);
+    x_send(&c[0], 12 + n * 4);
+}
+
+fn x_ungrab_pointer() {
+    var u: u8[8];
+    memset(&u[0], 0, 8);
+    u[0] = 27; p16(&u[0], 2, 2);
+    x_send(&u[0], 8);
+}
+
+/// is the window maximized? (reads _NET_WM_STATE)
+fn x_query_state() {
+    var g: u8[24];
+    memset(&g[0], 0, 24);
+    g[0] = 20; p16(&g[0], 2, 6); p32(&g[0], 4, x_win); p32(&g[0], 8, x_a_wmstate); p32(&g[0], 12, 0); p32(&g[0], 16, 0); p32(&g[0], 20, 32);
+    x_send(&g[0], 24);
+    var rep: u8[32];
+    if (x_wait_reply(&rep[0]) != 1) { return; }
+    let n = g32(&rep[0], 16);
+    let extra = g32(&rep[0], 4) * 4;
+    var v = 0;
+    if (extra > 0 && extra < 4096) {
+        let b = alloc(extra + 4) as *u8;
+        x_read_exact(b, extra);
+        for (i in 0..n) { let a = g32(b, i * 4); if (a == x_a_max_v || a == x_a_max_h) { v = 1; } }
+        free(b);
+    }
+    ev_window_state(v);
+}
+
+/// rounded window corners for opaque windows: the SHAPE extension cuts the window outline (no compositor needed)
+fn be_apply_shape() {
+    if (x_shape_op == 0 || xfd < 0) { return; }
+    var r = su_win_radius();
+    if (x_argb != 0) { r = 0; }                           // a translucent window rounds itself through alpha
+    let w = gfx_w; let h = gfx_h;
+    if (r * 2 > su_min(w, h)) { r = su_min(w, h) / 2; }
+    let n = r > 0 ? 2 * r + 1 : 1;
+    let b = alloc(16 + n * 8 + 8) as *u8;
+    memset(b, 0, 16 + n * 8);
+    b[0] = x_shape_op as u8; b[1] = 1; p16(b, 2, 4 + 2 * n);
+    b[4] = 0; b[5] = 0; b[6] = 0;
+    p32(b, 8, x_win);
+    var k = 0;
+    if (r > 0) {
+        for (y in 0..r) {
+            let dy = float(r - y) - 0.5;
+            let dx = fsqrt(float(r * r) - dy * dy);
+            let inset = r - int(dx);
+            let o = 16 + k * 8;
+            p16(b, o, inset); p16(b, o + 2, y); p16(b, o + 4, w - 2 * inset); p16(b, o + 6, 1); k++;
+            let o2 = 16 + k * 8;
+            p16(b, o2, inset); p16(b, o2 + 2, h - 1 - y); p16(b, o2 + 4, w - 2 * inset); p16(b, o2 + 6, 1); k++;
+        }
+        let o3 = 16 + k * 8;
+        p16(b, o3, 0); p16(b, o3 + 2, r); p16(b, o3 + 4, w); p16(b, o3 + 6, h - 2 * r); k++;
+    } else {
+        p16(b, 16, 0); p16(b, 18, 0); p16(b, 20, w); p16(b, 22, h); k = 1;
+    }
+    x_send(b, 16 + k * 8);
+    free(b);
+}
+
+fn be_set_opacity(pct: int) {
+    if (xfd < 0 || x_a_opacity == 0) { return; }
+    var v: u8[4];
+    p32(&v[0], 0, (pct * 0xFFFFFFFF) / 100);
+    x_prop(x_win, x_a_opacity, 6, 32, &v[0], 1);
+}
+
+fn be_minimize() {
+    if (xfd < 0) { return; }
+    if (x_has_wm != 0) { x_client_msg(x_a_change_state, 3, 0, 0, 0, 0); }
+}
+
+fn be_set_maximized(on: bool) {
+    if (xfd < 0) { return; }
+    if (x_has_wm != 0) {
+        x_client_msg(x_a_wmstate, on ? 1 : 0, x_a_max_v, x_a_max_h, 1, 0);
+        return;
+    }
+    // no window manager: resize the window to the screen ourselves
+    if (on && x_rest_ok == 0) {
+        x_rest_x = x_win_x; x_rest_y = x_win_y; x_rest_w = gfx_w; x_rest_h = gfx_h; x_rest_ok = 1;
+        x_configure(15, 0, 0, x_scr_w, x_scr_h);
+        ev_window_state(1);
+    } else if (!on && x_rest_ok != 0) {
+        x_configure(15, x_rest_x, x_rest_y, x_rest_w, x_rest_h);
+        x_rest_ok = 0;
+        ev_window_state(0);
+    }
+}
+
+fn be_begin_move() {
+    if (xfd < 0) { return; }
+    if (x_has_wm != 0) {
+        x_ungrab_pointer();
+        x_client_msg(x_a_moveresize, g_root_x, g_root_y, 8, 1, 1);
+    } else if (g_maximized == 0) {
+        x_man = 1; x_man_rx = g_root_x; x_man_ry = g_root_y; x_man_x = x_win_x; x_man_y = x_win_y; x_man_w = gfx_w; x_man_h = gfx_h;
+    }
+}
+
+fn be_begin_resize(edge: int) {
+    if (xfd < 0) { return; }
+    if (x_has_wm != 0) {
+        x_ungrab_pointer();
+        x_client_msg(x_a_moveresize, g_root_x, g_root_y, edge, 1, 1);
+    } else {
+        x_man = 2; x_man_edge = edge; x_man_rx = g_root_x; x_man_ry = g_root_y; x_man_x = x_win_x; x_man_y = x_win_y; x_man_w = gfx_w; x_man_h = gfx_h;
+    }
+}
+
+/// manual drag / resize (no window manager)
+fn x_manual_motion() {
+    let dx = g_root_x - x_man_rx; let dy = g_root_y - x_man_ry;
+    if (x_man == 1) { x_configure(3, x_man_x + dx, x_man_y + dy, 0, 0); return; }
+    var nx = x_man_x; var ny = x_man_y; var nw = x_man_w; var nh = x_man_h;
+    let e = x_man_edge;
+    if (e == 3 || e == 2 || e == 4) { nw = x_man_w + dx; }
+    if (e == 7 || e == 0 || e == 6) { nw = x_man_w - dx; nx = x_man_x + dx; }
+    if (e == 5 || e == 4 || e == 6) { nh = x_man_h + dy; }
+    if (e == 1 || e == 0 || e == 2) { nh = x_man_h - dy; ny = x_man_y + dy; }
+    if (nw < 320) { if (nx != x_man_x) { nx = x_man_x + x_man_w - 320; } nw = 320; }
+    if (nh < 240) { if (ny != x_man_y) { ny = x_man_y + x_man_h - 240; } nh = 240; }
+    x_configure(15, nx, ny, nw, nh);
+}
+
+fn x_cursor_glyph(kind: int) -> int {
+    if (kind == CUR_HAND) { return 60; }
+    if (kind == CUR_IBEAM) { return 152; }
+    if (kind >= CUR_EDGE && kind < CUR_EDGE + 8) {
+        let e = kind - CUR_EDGE;
+        if (e == 0) { return 134; } if (e == 1) { return 138; } if (e == 2) { return 136; } if (e == 3) { return 96; }
+        if (e == 4) { return 14; } if (e == 5) { return 16; } if (e == 6) { return 12; }
+        return 70;
+    }
+    return 68;
+}
+
+fn be_set_cursor(kind: int) {
+    if (xfd < 0) { return; }
+    let slot = kind >= CUR_EDGE ? 3 + (kind - CUR_EDGE) : kind;       // 0..2 and 3..10
+    if (slot < 0 || slot >= 32) { return; }
+    if (x_cursor_font == 0) {
+        x_cursor_font = x_rid_base + 8;
+        var of: u8[20];
+        memset(&of[0], 0, 20);
+        of[0] = 45; p16(&of[0], 2, 5); p32(&of[0], 4, x_cursor_font); p16(&of[0], 8, 6);
+        memcpy(&of[12], "cursor", 6);
+        x_send(&of[0], 20);
+    }
+    if (x_cursors[slot] == 0) {
+        let cid = x_rid_base + 40 + slot;
+        let g = x_cursor_glyph(kind);
+        var gc: u8[32];
+        memset(&gc[0], 0, 32);
+        gc[0] = 94; p16(&gc[0], 2, 8); p32(&gc[0], 4, cid); p32(&gc[0], 8, x_cursor_font); p32(&gc[0], 12, x_cursor_font);
+        p16(&gc[0], 16, g); p16(&gc[0], 18, g + 1);
+        p16(&gc[0], 26, 65535); p16(&gc[0], 28, 65535); p16(&gc[0], 30, 65535);
+        x_send(&gc[0], 32);
+        x_cursors[slot] = cid;
+    }
+    var ca: u8[16];
+    memset(&ca[0], 0, 16);
+    ca[0] = 2; p16(&ca[0], 2, 4); p32(&ca[0], 4, x_win); p32(&ca[0], 8, 0x4000); p32(&ca[0], 12, x_cursors[slot]);
+    x_send(&ca[0], 16);
+}
+
+/// true when the window is a real translucent ARGB window (needs a compositing manager to show through)
+fn be_translucent() -> bool { return x_argb != 0; }
+
+fn be_title(t: *u8) {
+    if (xfd < 0) { return; }
+    x_prop(x_win, 39, 31, 8, t, strlen(t));
+    if (x_a_netname != 0 && x_a_utf8 != 0) { x_prop(x_win, x_a_netname, x_a_utf8, 8, t, strlen(t)); }
+}
+
+/// IPv4 address (host byte order, 0 = unknown) of a host name: dotted quad, "localhost", or a line of /etc/hosts
+fn x_resolve_ipv4(name: *u8) -> int {
+    var parts = 0; var cur = 0; var digits = 0; var ip = 0; var ok = true;
+    var i = 0;
+    while (true) {
+        let c = name[i] as int;
+        if (c >= '0' && c <= '9') { cur = cur * 10 + (c - '0'); digits++; if (cur > 255) { ok = false; } }
+        else if (c == '.' || c == 0) {
+            if (digits == 0) { ok = false; }
+            ip = (ip << 8) | cur; parts++; cur = 0; digits = 0;
+            if (c == 0) { break; }
+        } else { ok = false; break; }
+        i++;
+    }
+    if (ok && parts == 4) { return ip; }
+    if (strcmp(name, "localhost") == 0) { return 0x7F000001; }
+    var n = 0;
+    let d = su_read_file("/etc/hosts", &n);
+    if (d == null) { return 0; }
+    let nl = strlen(name);
+    var found = 0;
+    var p = 0;
+    while (p < n && found == 0) {
+        var e = p;
+        while (e < n && d[e] != 10) { e++; }
+        // first field: an IPv4 address, then names
+        var q = p;
+        while (q < e && d[q] != ' ' && d[q] != 9 && d[q] != '#') { q++; }
+        if (q > p && d[p] != '#') {
+            var cand = 0; var pc = 0; var dg = 0; var cv = 0; var good = true;
+            for (j in p..q + 1) {
+                let c = j < q ? d[j] as int : 0;
+                if (c >= '0' && c <= '9') { cv = cv * 10 + (c - '0'); dg++; }
+                else if (c == '.' || c == 0) { if (dg == 0) { good = false; } cand = (cand << 8) | (cv & 255); pc++; cv = 0; dg = 0; }
+                else { good = false; }
+            }
+            if (good && pc == 4) {
+                var t = q;
+                while (t < e && found == 0) {
+                    while (t < e && (d[t] == ' ' || d[t] == 9)) { t++; }
+                    if (t < e && d[t] == '#') { break; }
+                    var u = t;
+                    while (u < e && d[u] != ' ' && d[u] != 9 && d[u] != 13) { u++; }
+                    if (u - t == nl && memcmp(d + t, name, nl) == 0) { found = cand; }
+                    t = u;
+                }
+            }
+        }
+        p = e + 1;
+    }
+    free(d);
+    return found;
+}
+
+fn be_open(w: int, h: int, title: *u8) -> bool {
+    let disp = su_getenv("DISPLAY");
+    if (disp == null || disp[0] == 0) { return false; }
+    // DISPLAY = [host]:number[.screen]   ("" / "unix" = the local socket, anything else = TCP port 6000 + number)
+    var colon = -1;
+    var ci = 0;
+    while (disp[ci] != 0) { if (disp[ci] == ':') { colon = ci; } ci++; }
+    if (colon < 0) { return false; }
+    var num: u8[16];
+    var k = 0;
+    while (disp[colon + 1 + k] >= '0' && disp[colon + 1 + k] <= '9' && k < 12) { num[k] = disp[colon + 1 + k]; k++; }
+    num[k] = 0;
+    if (k == 0) { return false; }
+    var host: u8[256];
+    var hl = colon < 255 ? colon : 255;
+    memcpy(&host[0], disp, hl); host[hl] = 0;
+    let is_tcp = hl > 0 && !(hl == 4 && memcmp(&host[0], "unix", 4) == 0);
+    var r = -1;
+    var tcp_ip = 0;
+    if (is_tcp) {
+        tcp_ip = x_resolve_ipv4(&host[0]);
+        if (tcp_ip == 0) { return false; }
+        xfd = syscall(41, 2, 1, 0);                 // socket(AF_INET, SOCK_STREAM)
+        if (xfd < 0) { return false; }
+        var sa: u8[16];
+        memset(&sa[0], 0, 16);
+        let port = 6000 + atoi(&num[0]);
+        sa[0] = 2; sa[1] = 0;                       // AF_INET
+        sa[2] = ((port >> 8) & 255) as u8; sa[3] = (port & 255) as u8;
+        sa[4] = ((tcp_ip >> 24) & 255) as u8; sa[5] = ((tcp_ip >> 16) & 255) as u8; sa[6] = ((tcp_ip >> 8) & 255) as u8; sa[7] = (tcp_ip & 255) as u8;
+        r = syscall(42, xfd, &sa[0], 16);
+        if (r < 0) { syscall(3, xfd); xfd = -1; return false; }
+        var one: int[1];
+        one[0] = 1;
+        syscall(54, xfd, 6, 1, &one[0], 4);         // TCP_NODELAY: small requests must not wait for a full packet
+    } else {
+        xfd = syscall(41, 1, 1, 0);
+        if (xfd < 0) { return false; }
+        var addr: u8[110];
+        memset(&addr[0], 0, 110);
+        addr[0] = 1; addr[1] = 0;
+        let pre = "/tmp/.X11-unix/X";
+        memcpy(&addr[2], pre, 16);
+        memcpy(&addr[18], &num[0], k + 1);
+        r = syscall(42, xfd, &addr[0], 2 + 16 + k + 1);
+        if (r < 0) {
+            // abstract namespace (Xorg listens there too)
+            memset(&addr[0], 0, 110);
+            addr[0] = 1; addr[1] = 0; addr[2] = 0;
+            memcpy(&addr[3], pre, 16);
+            memcpy(&addr[19], &num[0], k);
+            r = syscall(42, xfd, &addr[0], 3 + 16 + k);
+            if (r < 0) { xfd = -1; return false; }
+        }
+    }
+    // setup request
+    var cookie: u8[16];
+    let has_cookie = x_find_cookie(&num[0], &cookie[0]);
+    var req: u8[64];
+    memset(&req[0], 0, 64);
+    req[0] = 'l'; p16(&req[0], 2, 11); p16(&req[0], 4, 0);
+    var rl = 12;
+    if (has_cookie) {
+        p16(&req[0], 6, 18); p16(&req[0], 8, 16);
+        memcpy(&req[12], "MIT-MAGIC-COOKIE-1", 18);
+        memcpy(&req[32], &cookie[0], 16);
+        rl = 48;
+    }
+    if (!x_send(&req[0], rl)) { return false; }
+    var hd: u8[8];
+    if (!x_read_exact(&hd[0], 8)) { return false; }
+    let add = g16(&hd[0], 6) * 4;
+    let d = alloc(add + 8) as *u8;
+    if (!x_read_exact(d, add)) { return false; }
+    if (hd[0] != 1) { return false; }
+    x_rid_base = g32(d, 4);
+    x_maxreq = g16(d, 18);
+    let vl = (g16(d, 16) + 3) & ~3;
+    let nf = d[21] as int;
+    x_keymin = d[26] as int;
+    let keymax = d[27] as int;
+    let so = 32 + vl + 8 * nf;
+    x_root = g32(d, so);
+    var rootvis = g32(d, so + 32);
+    x_scr_w = g16(d, so + 20); x_scr_h = g16(d, so + 22);
+    // a 32-bit TrueColor visual with the usual ARGB masks gives a window with real per-pixel transparency
+    x_depth = 24; x_visual = rootvis; x_argb = 0;
+    if (g_transparent != 0) {
+        var dp = so + 40;
+        let ndep = d[so + 39] as int;
+        for (di in 0..ndep) {
+            let dd = d[dp] as int; let nvis = g16(d, dp + 2);
+            var vp = dp + 8;
+            for (vi in 0..nvis) {
+                if (dd == 32 && (d[vp + 4] as int) == 4 && g32(d, vp + 8) == 0xFF0000 && x_argb == 0) { x_visual = g32(d, vp); x_depth = 32; x_argb = 1; }
+                vp = vp + 24;
+            }
+            dp = vp;
+        }
+        if (x_argb == 0) { gfx_alpha = 0; }              // no ARGB visual: render opaque (corners are cut with SHAPE instead)
+    }
+    free(d);
+
+    x_win = x_rid_base + 1;
+    x_gc = x_rid_base + 2;
+    // CreateWindow
+    let evmask = 1 | 2 | 4 | 8 | 64 | 0x8000 | 0x20000 | 0x400000;     // keys, buttons, motion, expose, structure, properties
+    if (x_argb != 0) {
+        var cm: u8[16];
+        memset(&cm[0], 0, 16);
+        cm[0] = 78; p16(&cm[0], 2, 4); p32(&cm[0], 4, x_rid_base + 3); p32(&cm[0], 8, x_root); p32(&cm[0], 12, x_visual);
+        x_send(&cm[0], 16);
+        var cw2: u8[44];
+        memset(&cw2[0], 0, 44);
+        cw2[0] = 1; cw2[1] = 32; p16(&cw2[0], 2, 11);
+        p32(&cw2[0], 4, x_win); p32(&cw2[0], 8, x_root);
+        p16(&cw2[0], 16, w); p16(&cw2[0], 18, h); p16(&cw2[0], 22, 1);
+        p32(&cw2[0], 24, x_visual);
+        p32(&cw2[0], 28, 0x8 | 0x800 | 0x2000);
+        p32(&cw2[0], 32, 0); p32(&cw2[0], 36, evmask); p32(&cw2[0], 40, x_rid_base + 3);
+        x_send(&cw2[0], 44);
+    } else {
+        var cw: u8[40];
+        memset(&cw[0], 0, 40);
+        cw[0] = 1; cw[1] = 0; p16(&cw[0], 2, 10);
+        p32(&cw[0], 4, x_win); p32(&cw[0], 8, x_root);
+        p16(&cw[0], 12, 0); p16(&cw[0], 14, 0); p16(&cw[0], 16, w); p16(&cw[0], 18, h); p16(&cw[0], 20, 0); p16(&cw[0], 22, 1);
+        p32(&cw[0], 24, rootvis);
+        p32(&cw[0], 28, 0x2 | 0x800);
+        p32(&cw[0], 32, th.bg);
+        p32(&cw[0], 36, evmask);
+        x_send(&cw[0], 40);
+    }
+    // GC
+    var gc: u8[16];
+    memset(&gc[0], 0, 16);
+    gc[0] = 55; p16(&gc[0], 2, 4); p32(&gc[0], 4, x_gc); p32(&gc[0], 8, x_win); p32(&gc[0], 12, 0);
+    x_send(&gc[0], 16);
+    // atoms
+    x_a_protocols = x_intern("WM_PROTOCOLS");
+    x_a_delete = x_intern("WM_DELETE_WINDOW");
+    x_a_netname = x_intern("_NET_WM_NAME");
+    x_a_utf8 = x_intern("UTF8_STRING");
+    x_a_icon = x_intern("_NET_WM_ICON");
+    x_a_wmstate = x_intern("_NET_WM_STATE");
+    x_a_max_v = x_intern("_NET_WM_STATE_MAXIMIZED_VERT");
+    x_a_max_h = x_intern("_NET_WM_STATE_MAXIMIZED_HORZ");
+    x_a_change_state = x_intern("WM_CHANGE_STATE");
+    x_a_moveresize = x_intern("_NET_WM_MOVERESIZE");
+    x_a_motif = x_intern("_MOTIF_WM_HINTS");
+    x_a_opacity = x_intern("_NET_WM_WINDOW_OPACITY");
+    x_a_wmcheck = x_intern("_NET_SUPPORTING_WM_CHECK");
+    // is a window manager running? (it advertises _NET_SUPPORTING_WM_CHECK on the root window)
+    var gp: u8[24];
+    memset(&gp[0], 0, 24);
+    gp[0] = 20; p16(&gp[0], 2, 6); p32(&gp[0], 4, x_root); p32(&gp[0], 8, x_a_wmcheck); p32(&gp[0], 12, 0); p32(&gp[0], 16, 0); p32(&gp[0], 20, 1);
+    x_send(&gp[0], 24);
+    var gr: u8[32];
+    x_has_wm = 0;
+    if (x_wait_reply(&gr[0]) == 1) {
+        if (g32(&gr[0], 16) > 0) { x_has_wm = 1; }
+        let ex = g32(&gr[0], 4) * 4;
+        if (ex > 0 && ex < 256) { let tmpb = alloc(ex + 4) as *u8; x_read_exact(tmpb, ex); free(tmpb); }
+    }
+    // SHAPE extension (rounded corners without a compositor)
+    var qe: u8[16];
+    memset(&qe[0], 0, 16);
+    qe[0] = 98; p16(&qe[0], 2, 4); p16(&qe[0], 4, 5);
+    memcpy(&qe[8], "SHAPE", 5);
+    x_send(&qe[0], 16);
+    var qr: u8[32];
+    x_shape_op = 0;
+    if (x_wait_reply(&qr[0]) == 1 && qr[8] != 0) { x_shape_op = qr[9] as int; }
+    // no decorations when frameless (honoured by every mainstream window manager)
+    if (g_frameless != 0) {
+        var mh: u8[20];
+        memset(&mh[0], 0, 20);
+        p32(&mh[0], 0, 2);                       // MWM_HINTS_DECORATIONS: decorations = 0 (all bytes zero)
+        x_prop(x_win, x_a_motif, x_a_motif, 32, &mh[0], 5);
+    }
+    x_win_w = w; x_win_h = h;
+    var del: u8[4];
+    p32(&del[0], 0, x_a_delete);
+    x_prop(x_win, x_a_protocols, 4, 32, &del[0], 1);
+    be_title(title);
+    x_prop(x_win, 67, 31, 8, "smoke_ui\0SmokeUI\0", 17);
+    // size hints: minimum 320x240
+    var sh: u8[72];
+    memset(&sh[0], 0, 72);
+    p32(&sh[0], 0, 16); p32(&sh[0], 20, 320); p32(&sh[0], 24, 240);
+    x_prop(x_win, 40, 42, 32, &sh[0], 18);
+    // icon: width, height, ARGB pixels
+    let ib = alloc(8 + 4096 * 4) as *u8;
+    p32(ib, 0, 64); p32(ib, 4, 64);
+    for (i in 0..4096) { p32(ib, 8 + i * 4, su_icon64[i]); }
+    x_prop(x_win, x_a_icon, 6, 32, ib, 2 + 4096);
+    free(ib);
+    // keyboard mapping
+    var km: u8[8];
+    memset(&km[0], 0, 8);
+    km[0] = 101; p16(&km[0], 2, 2); km[4] = x_keymin as u8; km[5] = (keymax - x_keymin + 1) as u8;
+    x_send(&km[0], 8);
+    var rep: u8[32];
+    if (x_wait_reply(&rep[0]) == 1) {
+        x_per = rep[1] as int;
+        let words = g32(&rep[0], 4);
+        let kb = alloc(words * 4 + 4) as *u8;
+        x_read_exact(kb, words * 4);
+        let total = su_min(words, 2048);
+        for (i in 0..total) { x_keys[i] = g32(kb, i * 4); }
+        free(kb);
+    }
+    x_shm_init();
+    // MapWindow
+    var mw: u8[8];
+    memset(&mw[0], 0, 8);
+    mw[0] = 8; p16(&mw[0], 2, 2); p32(&mw[0], 4, x_win);
+    x_send(&mw[0], 8);
+    return true;
+}
+
+/// sends a rectangle of the framebuffer to the window
+fn be_present_rect(rx: int, ry: int, rw: int, rh: int) {
+    if (xfd < 0) { return; }
+    if (gpu_on != 0) { glr_present(); return; }
+    var x0 = su_max(0, rx); var y0 = su_max(0, ry);
+    var x1 = su_min(gfx_w, rx + rw); var y1 = su_min(gfx_h, ry + rh);
+    if (x1 <= x0 || y1 <= y0) { return; }
+    let w = x1 - x0; let h = y1 - y0;
+    if (x_shm_addr != null && (gfx_px as *u32) == x_shm_addr) {
+        var sp: u8[40];
+        memset(&sp[0], 0, 40);
+        sp[0] = x_shm_op as u8; sp[1] = 3; p16(&sp[0], 2, 10);
+        p32(&sp[0], 4, x_win); p32(&sp[0], 8, x_gc);
+        p16(&sp[0], 12, gfx_w); p16(&sp[0], 14, gfx_h);
+        p16(&sp[0], 16, x0); p16(&sp[0], 18, y0); p16(&sp[0], 20, w); p16(&sp[0], 22, h);
+        p16(&sp[0], 24, x0); p16(&sp[0], 26, y0);
+        sp[28] = x_depth as u8; sp[29] = 2; sp[30] = 0;
+        p32(&sp[0], 32, x_shm_seg); p32(&sp[0], 36, 0);
+        if (!x_send(&sp[0], 40)) { g_quit = 1; return; }
+        x_sync();                                  // the server has copied the pixels: safe to draw the next frame
+        return;
+    }
+    // plain PutImage: copy the rectangle rows (the request needs tightly packed rows)
+    let maxbytes = su_min(x_maxreq * 4, 262140) - 32;
+    let rows = su_max(1, maxbytes / (w * 4));
+    let hdr = alloc(24) as *u8;
+    let tmp = alloc(rows * w * 4 + 16) as *u8;
+    var y = y0;
+    while (y < y1) {
+        let n = su_min(rows, y1 - y);
+        let bytes = n * w * 4;
+        for (r in 0..n) { memcpy(tmp + r * w * 4, (gfx_px as *u8) + ((y + r) * gfx_w + x0) * 4, w * 4); }
+        memset(hdr, 0, 24);
+        hdr[0] = 72; hdr[1] = 2; p16(hdr, 2, 6 + bytes / 4);
+        p32(hdr, 4, x_win); p32(hdr, 8, x_gc);
+        p16(hdr, 12, w); p16(hdr, 14, n); p16(hdr, 16, x0); p16(hdr, 18, y); hdr[20] = 0; hdr[21] = x_depth as u8;
+        if (!x_send(hdr, 24)) { g_quit = 1; break; }
+        if (!x_send(tmp, bytes)) { g_quit = 1; break; }
+        y = y + n;
+    }
+    free(hdr); free(tmp);
+}
+
+fn be_present() { be_present_rect(0, 0, gfx_w, gfx_h); }
+
+
+/// null: a kcs Linux executable is static, so it cannot load Mesa / a GPU driver (see docs/PLATFORMS.md)
+fn be_gpu_name() -> *u8 { return gpu_on != 0 ? glr_renderer : null; }
+
+/// the name of the present path, for diagnostics
+fn be_present_name() -> *u8 {
+    if (xfd < 0) { return "none"; }
+    if (gpu_on != 0) { return x_argb != 0 ? "EGL / OpenGL (GPU), ARGB translucent window" : "EGL / OpenGL (GPU)"; }
+    if (x_argb != 0) { return x_shm_addr != null ? "X11 MIT-SHM, ARGB translucent window" : "X11 PutImage, ARGB translucent window"; }
+    return x_shm_addr != null ? "X11 MIT-SHM (zero copy)" : "X11 PutImage";
+}
+
+fn x_keysym(code: int, state: int) -> int {
+    if (x_per <= 0) { return 0; }
+    let base = (code - x_keymin) * x_per;
+    if (base < 0 || base + x_per > 2048) { return 0; }
+    var col = (state & 1) != 0 && x_per > 1 ? 1 : 0;
+    var ks = x_keys[base + col];
+    if (ks == 0) { ks = x_keys[base]; }
+    // caps lock flips letters
+    if ((state & 2) != 0 && col == 0 && ks >= 'a' && ks <= 'z') { ks = ks - 32; }
+    else if ((state & 2) != 0 && col == 1 && ks >= 'A' && ks <= 'Z') { ks = ks + 32; }
+    return ks;
+}
+
+fn x_put_utf8(out: *u8, cp: int) {
+    if (cp < 128) { out[0] = cp as u8; out[1] = 0; }
+    else if (cp < 2048) { out[0] = (0xC0 | (cp >> 6)) as u8; out[1] = (0x80 | (cp & 63)) as u8; out[2] = 0; }
+    else { out[0] = (0xE0 | (cp >> 12)) as u8; out[1] = (0x80 | ((cp >> 6) & 63)) as u8; out[2] = (0x80 | (cp & 63)) as u8; out[3] = 0; }
+}
+
+fn x_key_event(code: int, state: int) {
+    let ks = x_keysym(code, state);
+    var mods = 0;
+    if ((state & 1) != 0) { mods = mods | 1; }
+    if ((state & 4) != 0) { mods = mods | 2; }
+    if ((state & 8) != 0) { mods = mods | 4; }
+    var name: *u8 = "";
+    var text: u8[8];
+    text[0] = 0;
+    if (ks == 0xff0d || ks == 0xff8d) { name = "Enter"; }
+    else if (ks == 0xff08) { name = "Backspace"; }
+    else if (ks == 0xff09 || ks == 0xfe20) { name = "Tab"; if (ks == 0xfe20) { mods = mods | 1; } }
+    else if (ks == 0xff1b) { name = "Escape"; }
+    else if (ks == 0xffff) { name = "Delete"; }
+    else if (ks == 0xff50) { name = "Home"; } else if (ks == 0xff57) { name = "End"; }
+    else if (ks == 0xff51) { name = "Left"; } else if (ks == 0xff53) { name = "Right"; }
+    else if (ks == 0xff52) { name = "Up"; } else if (ks == 0xff54) { name = "Down"; }
+    else if (ks == 0xff55) { name = "PageUp"; } else if (ks == 0xff56) { name = "PageDown"; }
+    else if (ks == 0x20) { name = "Space"; text[0] = ' '; text[1] = 0; }
+    else if (ks >= 0xffb0 && ks <= 0xffb9) { x_put_utf8(&text[0], '0' + (ks - 0xffb0)); }
+    else if (ks >= 0x21 && ks <= 0xff) { x_put_utf8(&text[0], ks); }
+    else if ((ks & 0xFF000000) == 0x01000000) { x_put_utf8(&text[0], ks & 0xFFFFFF); }
+    else { return; }
+    ev_key(name, &text[0], mods);
+}
+
+fn x_event(e: *u8) {
+    let code = (e[0] as int) & 0x7f;
+    if (code == 2) { x_key_event(e[1] as int, g16(e, 28)); }
+    else if (code == 4) {
+        let b = e[1] as int;
+        let x = gs16(e, 24); let y = gs16(e, 26);
+        g_root_x = gs16(e, 20); g_root_y = gs16(e, 22);
+        if (b == 1) { ev_down(x, y); }
+        else if (b == 4) { ev_wheel(-48, x, y); }
+        else if (b == 5) { ev_wheel(48, x, y); }
+    }
+    else if (code == 5) {
+        g_root_x = gs16(e, 20); g_root_y = gs16(e, 22);
+        if ((e[1] as int) == 1) { x_man = 0; ev_up(gs16(e, 24), gs16(e, 26)); }
+    }
+    else if (code == 6) {
+        g_root_x = gs16(e, 20); g_root_y = gs16(e, 22);
+        if (x_man != 0) { x_manual_motion(); return; }
+        ev_move(gs16(e, 24), gs16(e, 26));
+    }
+    else if (code == 12) { g_need_draw = 1; }
+    else if (code == 22) {
+        x_win_x = gs16(e, 16); x_win_y = gs16(e, 18);
+        let nw = g16(e, 20); let nh = g16(e, 22);
+        let changed = nw != gfx_w || nh != gfx_h;
+        ev_resize(nw, nh);
+        if (changed) { be_apply_shape(); }
+    }
+    else if (code == 28) { if (g32(e, 8) == x_a_wmstate) { x_query_state(); } }
+    else if (code == 30) { x_selection_request(e); }
+    else if (code == 29) { x_clip_own = 0; }
+    else if (code == 33) { if (g32(e, 12) == x_a_delete) { g_quit = 1; } }
+}
+
+// ------------------------------------------------------------------ clipboard (the CLIPBOARD selection, UTF8_STRING / STRING)
+
+var x_a_clipboard: int; var x_a_targets: int; var x_a_cprop: int; var x_a_incr: int;
+var x_clip_text: *u8;               // what this program offers while it owns the selection
+var x_clip_own: int;
+
+fn x_clip_atoms() {
+    if (x_a_clipboard != 0) { return; }
+    x_a_clipboard = x_intern("CLIPBOARD");
+    x_a_targets = x_intern("TARGETS");
+    x_a_cprop = x_intern("SMOKE_UI_CLIP");
+    x_a_incr = x_intern("INCR");
+}
+
+fn be_clip_set(t: *u8) {
+    if (xfd < 0 || t == null) { return; }
+    x_clip_atoms();
+    if (x_clip_text != null) { free(x_clip_text); }
+    x_clip_text = su_str_dup(t);
+    var rq: u8[16];
+    memset(&rq[0], 0, 16);
+    rq[0] = 22; p16(&rq[0], 2, 4);                              // SetSelectionOwner(owner, selection, time = CurrentTime)
+    p32(&rq[0], 4, x_win); p32(&rq[0], 8, x_a_clipboard);
+    x_send(&rq[0], 16);
+    x_clip_own = 1;
+}
+
+/// another client asked for our selection: answer with the text (or TARGETS), or refuse with property None
+fn x_selection_request(e: *u8) {
+    let requestor = g32(e, 12); let selection = g32(e, 16); let target = g32(e, 20);
+    var prop = g32(e, 24);
+    if (prop == 0) { prop = target; }
+    var ok = false;
+    if (x_clip_own != 0 && x_clip_text != null && selection == x_a_clipboard) {
+        if (target == x_a_targets) {
+            var tl: u8[12];
+            p32(&tl[0], 0, x_a_targets); p32(&tl[0], 4, x_a_utf8); p32(&tl[0], 8, 31);
+            x_prop(requestor, prop, 4, 32, &tl[0], 3); ok = true;
+        } else if (target == x_a_utf8 || target == 31) {
+            x_prop(requestor, prop, target, 8, x_clip_text, strlen(x_clip_text)); ok = true;
+        }
+    }
+    var ev: u8[44];
+    memset(&ev[0], 0, 44);
+    ev[0] = 25; p16(&ev[0], 2, 11);                             // SendEvent(destination = requestor, event-mask = 0)
+    p32(&ev[0], 4, requestor);
+    ev[12] = 31;                                                 // SelectionNotify
+    p32(&ev[0], 12 + 4, g32(e, 4)); p32(&ev[0], 12 + 8, requestor); p32(&ev[0], 12 + 12, selection);
+    p32(&ev[0], 12 + 16, target); p32(&ev[0], 12 + 20, ok ? prop : 0);
+    x_send(&ev[0], 44);
+}
+
+/// the text on the system clipboard (heap string) or null
+fn be_clip_get() -> *u8 {
+    if (xfd < 0) { return null; }
+    x_clip_atoms();
+    if (x_clip_own != 0 && x_clip_text != null) { return su_str_dup(x_clip_text); }
+    var rq: u8[24];
+    memset(&rq[0], 0, 24);
+    rq[0] = 24; p16(&rq[0], 2, 6);                              // ConvertSelection
+    p32(&rq[0], 4, x_win); p32(&rq[0], 8, x_a_clipboard); p32(&rq[0], 12, x_a_utf8); p32(&rq[0], 16, x_a_cprop);
+    x_send(&rq[0], 24);
+    // wait (at most ~600 ms) for the owner's SelectionNotify; other events are queued for the main loop
+    var prop = 0;
+    var got = false;
+    var waited = 0;
+    while (!got && waited < 600) {
+        var pf: int[1];
+        pf[0] = xfd | (1 << 32);
+        if (syscall(7, &pf[0], 1, 50) <= 0) { waited = waited + 50; continue; }
+        var pk: u8[32];
+        if (!x_read_exact(&pk[0], 32)) { return null; }
+        let c = (pk[0] as int) & 0x7f;
+        if (c == 31) { prop = g32(&pk[0], 20); got = true; }
+        else if (c == 30) { x_selection_request(&pk[0]); }
+        else if (c != 1 && c != 0 && x_inn + 32 <= 8192) { memcpy(&x_in[x_inn], &pk[0], 32); x_inn = x_inn + 32; }
+    }
+    if (!got || prop == 0) { return null; }
+    var gp: u8[24];
+    memset(&gp[0], 0, 24);
+    gp[0] = 20; gp[1] = 1; p16(&gp[0], 2, 6);                   // GetProperty(delete = true, any type, up to 256 KiB)
+    p32(&gp[0], 4, x_win); p32(&gp[0], 8, prop); p32(&gp[0], 12, 0); p32(&gp[0], 16, 0); p32(&gp[0], 20, 65536);
+    x_send(&gp[0], 24);
+    var rep: u8[32];
+    if (x_wait_reply(&rep[0]) != 1) { return null; }
+    let extra = g32(&rep[0], 4) * 4;
+    let vlen = g32(&rep[0], 16);
+    let type = g32(&rep[0], 8);
+    let fmt = rep[1] as int;
+    var buf = alloc(extra + 8) as *u8;
+    if (extra > 0 && !x_read_exact(buf, extra)) { free(buf); return null; }
+    if (fmt != 8 || type == x_a_incr || vlen <= 0) { free(buf); return null; }
+    buf[vlen] = 0;
+    return buf;
+}
+
+/// waits up to `timeout` ms for input and dispatches everything that arrived
+fn be_poll(timeout: int) {
+    if (xfd < 0) { g_quit = 1; return; }
+    var pf: int[1];
+    pf[0] = xfd | (1 << 32);
+    let r = syscall(7, &pf[0], 1, timeout);
+    if (r > 0) {
+        let n = syscall(0, xfd, &x_in[x_inn], 8192 - x_inn);
+        if (n <= 0) { g_quit = 1; return; }
+        x_inn = x_inn + n;
+    }
+    var o = 0;
+    while (x_inn - o >= 32) {
+        x_event(&x_in[o]);
+        o = o + 32;
+    }
+    if (o > 0) { memcpy(&x_in[0], &x_in[o], x_inn - o); x_inn = x_inn - o; }
+}
+
+fn be_close() {
+    if (xfd >= 0) { syscall(3, xfd); xfd = -1; }
+}
+#endif

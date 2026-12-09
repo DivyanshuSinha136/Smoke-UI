@@ -1,0 +1,216 @@
+// core/anim.kc -- the animation baseline: SMIL (<animate>, <animateTransform>) builders, easing presets,
+// entrance / looping / one-shot presets for widgets.
+//
+// One-shot animations carry an absolute begin time on the engine clock (the widget's t_enter / play time plus a
+// delay), so they play for widgets that appear later and the same markup works in a standalone export (where
+// the clock starts at 0).  Looping animations run from time 0 with repeatCount="indefinite".
+
+const EASE_LINEAR = 0;
+const EASE = 1;
+const EASE_IN = 2;
+const EASE_OUT = 3;
+const EASE_INOUT = 4;
+const EASE_SPRING = 5;     // overshoots, settles
+const EASE_BACK = 6;       // pulls back first
+const EASE_EXPO = 7;       // fast start, long tail
+
+const EN_NONE = 0;
+const EN_FADE = 1;
+const EN_RISE = 2;         // fade + slide up
+const EN_DROP = 3;         // fade + slide down
+const EN_LEFT = 4;         // fade + slide in from the left
+const EN_RIGHT = 5;        // fade + slide in from the right
+const EN_ZOOM = 6;         // fade + scale up
+const EN_POP = 7;          // scale up with overshoot
+
+const LP_NONE = 0;
+const LP_PULSE = 1;        // gentle scale
+const LP_FLOAT = 2;        // bob up and down
+const LP_SPIN = 3;
+const LP_BLINK = 4;
+const LP_BREATHE = 5;      // slow opacity swell
+
+const PL_SHAKE = 1;        // one-shot: ui_play(id, PL_*)
+const PL_BOUNCE = 2;
+const PL_PULSE = 3;
+const PL_FLASH = 4;
+const PL_WOBBLE = 5;
+
+
+/// calcMode / keyTimes / keySplines for an easing (two-keyframe animations)
+fn anim_ease(s: *Sb, ease: int) {
+    if (ease == EASE_LINEAR) { return; }
+    sb_put(s, " calcMode=\"spline\" keyTimes=\"0;1\" keySplines=\"");
+    if (ease == EASE) { sb_put(s, ".25 .1 .25 1"); }
+    else if (ease == EASE_IN) { sb_put(s, ".42 0 1 1"); }
+    else if (ease == EASE_OUT) { sb_put(s, ".0 0 .2 1"); }
+    else if (ease == EASE_INOUT) { sb_put(s, ".65 0 .35 1"); }
+    else if (ease == EASE_SPRING) { sb_put(s, ".34 1.56 .64 1"); }
+    else if (ease == EASE_BACK) { sb_put(s, ".68 -.55 .27 1.55"); }
+    else { sb_put(s, ".16 1 .3 1"); }
+    sb_put(s, "\"");
+}
+
+var su_anim_t0: int;       // ms (since the app started) that the animations being written are relative to
+
+/// begin time: absolute seconds on the engine's clock
+fn su_begin(s: *Sb, delay_ms: int, seq: int) {
+    sb_put(s, " begin=\""); sb_secs(s, su_anim_t0 + delay_ms); sb_put(s, "\"");
+}
+
+/// <animate> of one attribute, from -> to (values are written as given: "0", "1", "120"...)
+fn anim_attr(s: *Sb, attr: *u8, from: *u8, to: *u8, dur_ms: int, delay_ms: int, ease: int) {
+    sb_put(s, "<animate attributeName=\""); sb_put(s, attr);
+    sb_put(s, "\" from=\""); sb_put(s, from); sb_put(s, "\" to=\""); sb_put(s, to);
+    sb_put(s, "\" dur=\""); sb_secs(s, dur_ms); sb_put(s, "\" fill=\"freeze\"");
+    su_begin(s, delay_ms, 0);
+    anim_ease(s, ease);
+    sb_put(s, "/>");
+}
+
+/// <animateTransform type=translate|scale|rotate from -> to
+fn anim_xf(s: *Sb, type: *u8, from: *u8, to: *u8, dur_ms: int, delay_ms: int, ease: int) {
+    sb_put(s, "<animateTransform attributeName=\"transform\" type=\""); sb_put(s, type);
+    sb_put(s, "\" from=\""); sb_put(s, from); sb_put(s, "\" to=\""); sb_put(s, to);
+    sb_put(s, "\" dur=\""); sb_secs(s, dur_ms); sb_put(s, "\" fill=\"freeze\"");
+    su_begin(s, delay_ms, 0);
+    anim_ease(s, ease);
+    sb_put(s, "/>");
+}
+
+/// a looping <animate> through values ("1;1.06;1")
+fn anim_loop(s: *Sb, attr: *u8, values: *u8, dur_ms: int) {
+    sb_put(s, "<animate attributeName=\""); sb_put(s, attr);
+    sb_put(s, "\" values=\""); sb_put(s, values);
+    sb_put(s, "\" dur=\""); sb_secs(s, dur_ms);
+    sb_put(s, "\" repeatCount=\"indefinite\" calcMode=\"spline\" keySplines=\"");
+    // one spline per interval: count the ';' in values
+    var n = 0;
+    var i = 0;
+    while (values[i] != 0) { if (values[i] == ';') { n++; } i++; }
+    for (k in 0..n) { if (k > 0) { sb_put(s, ";"); } sb_put(s, ".45 0 .55 1"); }
+    sb_put(s, "\"/>");
+}
+
+fn anim_loop_xf(s: *Sb, type: *u8, values: *u8, dur_ms: int) {
+    sb_put(s, "<animateTransform attributeName=\"transform\" type=\""); sb_put(s, type);
+    sb_put(s, "\" values=\""); sb_put(s, values);
+    sb_put(s, "\" dur=\""); sb_secs(s, dur_ms);
+    sb_put(s, "\" repeatCount=\"indefinite\" calcMode=\"spline\" keySplines=\"");
+    var n = 0;
+    var i = 0;
+    while (values[i] != 0) { if (values[i] == ';') { n++; } i++; }
+    for (k in 0..n) { if (k > 0) { sb_put(s, ";"); } sb_put(s, ".45 0 .55 1"); }
+    sb_put(s, "\"/>");
+}
+
+/// how many <g> wrappers an enter preset opens (so open and close always agree)
+fn anim_enter_groups(preset: int) -> int {
+    if (preset == EN_NONE) { return 0; }
+    if (preset == EN_FADE) { return 1; }
+    if (preset == EN_ZOOM || preset == EN_POP) { return 4; }
+    return 2;
+}
+
+/// opens the wrapper groups of an entrance animation around something centred on (cx, cy)
+fn anim_enter_open(s: *Sb, preset: int, delay_ms: int, cx: int, cy: int) {
+    if (preset == EN_NONE) { return; }
+    // fade group
+    sb_put(s, "<g opacity=\"0\">");
+    if (preset == EN_POP) { anim_attr(s, "opacity", "0", "1", 180, delay_ms, EASE_OUT); }
+    else { anim_attr(s, "opacity", "0", "1", 380, delay_ms, EASE_OUT); }
+    if (preset == EN_FADE) { return; }
+    if (preset == EN_RISE || preset == EN_DROP || preset == EN_LEFT || preset == EN_RIGHT) {
+        var f: *u8 = "0 14";
+        if (preset == EN_DROP) { f = "0 -14"; }
+        if (preset == EN_LEFT) { f = "-18 0"; }
+        if (preset == EN_RIGHT) { f = "18 0"; }
+        sb_put(s, "<g transform=\"translate(");
+        sb_put(s, f);
+        sb_put(s, ")\">");
+        anim_xf(s, "translate", f, "0 0", 520, delay_ms, EASE_EXPO);
+        return;
+    }
+    // zoom / pop: translate(c) scale(k) translate(-c)
+    sb_put(s, "<g transform=\"translate("); sb_int(s, cx); sb_ch(s, ' '); sb_int(s, cy); sb_put(s, ")\">");
+    if (preset == EN_POP) {
+        sb_put(s, "<g transform=\"scale(.6)\">");
+        anim_xf(s, "scale", ".6", "1", 460, delay_ms, EASE_SPRING);
+    } else {
+        sb_put(s, "<g transform=\"scale(.92)\">");
+        anim_xf(s, "scale", ".92", "1", 420, delay_ms, EASE_EXPO);
+    }
+    sb_put(s, "<g transform=\"translate("); sb_int(s, 0 - cx); sb_ch(s, ' '); sb_int(s, 0 - cy); sb_put(s, ")\">");
+}
+
+fn anim_enter_close(s: *Sb, preset: int) {
+    for (i in 0..anim_enter_groups(preset)) { sb_put(s, "</g>"); }
+}
+
+fn anim_loop_groups(preset: int) -> int {
+    if (preset == LP_NONE) { return 0; }
+    if (preset == LP_PULSE) { return 3; }
+    return 1;
+}
+
+/// looping ambient animation around something centred on (cx, cy)
+fn anim_loop_open(s: *Sb, preset: int, cx: int, cy: int) {
+    if (preset == LP_NONE) { return; }
+    if (preset == LP_PULSE) {
+        sb_put(s, "<g transform=\"translate("); sb_int(s, cx); sb_ch(s, ' '); sb_int(s, cy); sb_put(s, ")\"><g>");
+        anim_loop_xf(s, "scale", "1;1.07;1", 1800);
+        sb_put(s, "<g transform=\"translate("); sb_int(s, 0 - cx); sb_ch(s, ' '); sb_int(s, 0 - cy); sb_put(s, ")\">");
+        return;
+    }
+    sb_put(s, "<g>");
+    if (preset == LP_FLOAT) { anim_loop_xf(s, "translate", "0 0;0 -5;0 0", 3200); }
+    else if (preset == LP_BLINK) { anim_loop(s, "opacity", "1;.2;1", 1100); }
+    else if (preset == LP_BREATHE) { anim_loop(s, "opacity", "1;.55;1", 3600); }
+    else if (preset == LP_SPIN) {
+        sb_put(s, "<animateTransform attributeName=\"transform\" type=\"rotate\" from=\"0 "); sb_int(s, cx); sb_ch(s, ' '); sb_int(s, cy);
+        sb_put(s, "\" to=\"360 "); sb_int(s, cx); sb_ch(s, ' '); sb_int(s, cy);
+        sb_put(s, "\" dur=\"1.2s\" repeatCount=\"indefinite\"/>");
+    }
+}
+
+fn anim_loop_close(s: *Sb, preset: int) {
+    for (i in 0..anim_loop_groups(preset)) { sb_put(s, "</g>"); }
+}
+
+/// a one-shot, replayable animation (ui_play): re-triggered whenever seq changes
+fn anim_play_open(s: *Sb, preset: int, seq: int, cx: int, cy: int) {
+    if (preset == 0 || seq == 0) { return; }
+    sb_put(s, "<g>");
+    if (preset == PL_SHAKE || preset == PL_BOUNCE || preset == PL_WOBBLE) {
+        sb_put(s, "<animateTransform attributeName=\"transform\" type=\"");
+        if (preset == PL_WOBBLE) {
+            sb_put(s, "rotate\" values=\"0 "); sb_int(s, cx); sb_ch(s, ' '); sb_int(s, cy);
+            sb_put(s, ";-4 "); sb_int(s, cx); sb_ch(s, ' '); sb_int(s, cy);
+            sb_put(s, ";4 "); sb_int(s, cx); sb_ch(s, ' '); sb_int(s, cy);
+            sb_put(s, ";-2 "); sb_int(s, cx); sb_ch(s, ' '); sb_int(s, cy);
+            sb_put(s, ";0 "); sb_int(s, cx); sb_ch(s, ' '); sb_int(s, cy);
+            sb_put(s, "\" dur=\"0.5s\"");
+        } else if (preset == PL_SHAKE) {
+            sb_put(s, "translate\" values=\"0 0;-7 0;7 0;-5 0;5 0;-2 0;0 0\" dur=\"0.45s\"");
+        } else {
+            sb_put(s, "translate\" values=\"0 0;0 -12;0 0;0 -5;0 0\" dur=\"0.6s\"");
+        }
+        su_begin(s, 0, seq);
+        sb_put(s, "/>");
+    } else if (preset == PL_PULSE) {
+        sb_put(s, "<g transform=\"translate("); sb_int(s, cx); sb_ch(s, ' '); sb_int(s, cy); sb_put(s, ")\"><g>");
+        sb_put(s, "<animateTransform attributeName=\"transform\" type=\"scale\" values=\"1;1.14;1\" dur=\"0.4s\"");
+        su_begin(s, 0, seq);
+        sb_put(s, "/><g transform=\"translate("); sb_int(s, 0 - cx); sb_ch(s, ' '); sb_int(s, 0 - cy); sb_put(s, ")\">");
+    } else {
+        sb_put(s, "<animate attributeName=\"opacity\" values=\"1;.2;1;.2;1\" dur=\"0.7s\"");
+        su_begin(s, 0, seq);
+        sb_put(s, "/>");
+    }
+}
+
+fn anim_play_close(s: *Sb, preset: int, seq: int) {
+    if (preset == 0 || seq == 0) { return; }
+    if (preset == PL_PULSE) { sb_put(s, "</g></g></g>"); }
+    sb_put(s, "</g>");
+}

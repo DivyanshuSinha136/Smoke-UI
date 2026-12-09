@@ -1,0 +1,342 @@
+// core/gfx.kc -- the software rasterizer behind Smoke UI's SVG engine.
+//   * a 0x00RRGGBB framebuffer, rectangular clipping, group opacity
+//   * path building with the SVG path language (lines, cubic/quadratic curves, arcs), flattened in device space
+//   * anti-aliased non-zero fills by exact signed-area accumulation, strokes (round joins/caps, dashes)
+//   * solid, linear and radial gradient paints
+// Everything is plain KingCobra: no libc, no external renderer.
+
+struct Mat { a: float, b: float, c: float, d: float, e: float, f: float }
+
+fn mat_id() -> Mat { return Mat { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }; }
+
+/// m applied after n (n first): result = m * n
+fn mat_mul(m: Mat, n: Mat) -> Mat {
+    return Mat {
+        a: m.a * n.a + m.c * n.b, b: m.b * n.a + m.d * n.b,
+        c: m.a * n.c + m.c * n.d, d: m.b * n.c + m.d * n.d,
+        e: m.a * n.e + m.c * n.f + m.e, f: m.b * n.e + m.d * n.f + m.f
+    };
+}
+fn mat_translate(x: float, y: float) -> Mat { return Mat { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: x, f: y }; }
+fn mat_scale(x: float, y: float) -> Mat { return Mat { a: x, b: 0.0, c: 0.0, d: y, e: 0.0, f: 0.0 }; }
+fn mat_rotate(deg: float) -> Mat {
+    let r = deg * 3.14159265358979 / 180.0;
+    let c = cos(r); let s = sin(r);
+    return Mat { a: c, b: s, c: 0.0 - s, d: c, e: 0.0, f: 0.0 };
+}
+
+var gfx_px: *u32;
+var gfx_w: int;
+var gfx_h: int;
+var clip_x0: int; var clip_y0: int; var clip_x1: int; var clip_y1: int;
+var g_alpha: float = 1.0;       // group opacity in effect
+var gfx_alpha: int;             // 1 = the framebuffer is premultiplied ARGB (translucent window); 0 = opaque RGB
+var cur_m: Mat;                 // current transform (user space -> device)
+
+fn gfx_init(w: int, h: int) {
+    if (gfx_px != null) { be_fb_free(gfx_px); }
+    gfx_px = be_fb_alloc(w, h);
+    gfx_w = w; gfx_h = h;
+    clip_x0 = 0; clip_y0 = 0; clip_x1 = w; clip_y1 = h;
+    cur_m = mat_id();
+    g_alpha = 1.0;
+    if (gpu_on != 0 && (glr_w != w || glr_h != h)) { glr_resize(w, h); }
+}
+
+fn gfx_clear(rgb: int) {
+    let n = gfx_w * gfx_h;
+    let v = (rgb | 0xFF000000) as u32;
+    for (i in 0..n) { gfx_px[i] = v; }
+}
+
+/// fully transparent framebuffer (translucent windows)
+fn gfx_clear_transparent() {
+    memset(gfx_px as *u8, 0, gfx_w * gfx_h * 4);
+}
+
+fn fabsf(x: float) -> float { return x < 0.0 ? 0.0 - x : x; }
+fn fminf(a: float, b: float) -> float { return a < b ? a : b; }
+fn fmaxf(a: float, b: float) -> float { return a > b ? a : b; }
+fn ffloor(x: float) -> int { var i = int(x); if (float(i) > x) { i = i - 1; } return i; }
+fn fceil(x: float) -> int { var i = int(x); if (float(i) < x) { i = i + 1; } return i; }
+
+// ------------------------------------------------------------------ path buffer (device space)
+
+var pp: *float;             // x, y pairs
+var pn: int;                // points
+var pcap: int;
+var pcs: *int;              // start index of each contour
+var pcl: *int;              // 1 = closed
+var pcn: int;               // contours
+var pccap: int;
+var pen_x: float; var pen_y: float;       // current point (device)
+var pen_ux: float; var pen_uy: float;     // current point (user), for relative commands
+var sub_x: float; var sub_y: float;       // start of the sub-path (user)
+
+fn path_reset() {
+    if (pp == null) {
+        pcap = 4096; pp = alloc(pcap * 16) as *float;
+        pccap = 256; pcs = alloc(pccap * 8) as *int; pcl = alloc(pccap * 8) as *int;
+    }
+    pn = 0; pcn = 0;
+}
+
+fn path_pt(x: float, y: float) {
+    if (pn >= pcap) {
+        let nc = pcap * 2;
+        let np = alloc(nc * 16) as *float;
+        memcpy(np as *u8, pp as *u8, pn * 16);
+        free(pp); pp = np; pcap = nc;
+    }
+    pp[pn * 2] = x; pp[pn * 2 + 1] = y; pn++;
+}
+
+fn path_end_contour(closed: int) {
+    if (pcn > 0) { pcl[pcn - 1] = closed; }
+}
+
+fn path_new_contour(closed: int) {
+    if (pcn >= pccap) {
+        let nc = pccap * 2;
+        let a = alloc(nc * 8) as *int; let b = alloc(nc * 8) as *int;
+        memcpy(a as *u8, pcs as *u8, pcn * 8); memcpy(b as *u8, pcl as *u8, pcn * 8);
+        free(pcs); free(pcl); pcs = a; pcl = b; pccap = nc;
+    }
+    pcs[pcn] = pn; pcl[pcn] = closed; pcn++;
+}
+
+fn path_move_dev(x: float, y: float) {
+    if (pcn >= pccap) {
+        let nc = pccap * 2;
+        let a = alloc(nc * 8) as *int; let b = alloc(nc * 8) as *int;
+        memcpy(a as *u8, pcs as *u8, pcn * 8); memcpy(b as *u8, pcl as *u8, pcn * 8);
+        free(pcs); free(pcl); pcs = a; pcl = b; pccap = nc;
+    }
+    pcs[pcn] = pn; pcl[pcn] = 0; pcn++;
+    path_pt(x, y);
+    pen_x = x; pen_y = y;
+}
+
+fn tx(x: float, y: float) -> float { return cur_m.a * x + cur_m.c * y + cur_m.e; }
+fn ty(x: float, y: float) -> float { return cur_m.b * x + cur_m.d * y + cur_m.f; }
+
+fn path_move(x: float, y: float) {
+    path_move_dev(tx(x, y), ty(x, y));
+    pen_ux = x; pen_uy = y; sub_x = x; sub_y = y;
+}
+
+/// after a closed sub-path, drawing continues from its start point in a new contour
+fn path_ensure() {
+    if (pcn > 0 && pcl[pcn - 1] == 1) { path_move(sub_x, sub_y); }
+}
+
+fn path_line(x: float, y: float) {
+    if (pcn == 0) { path_move(x, y); return; }
+    path_ensure();
+    path_pt(tx(x, y), ty(x, y));
+    pen_x = tx(x, y); pen_y = ty(x, y); pen_ux = x; pen_uy = y;
+}
+
+fn path_close() {
+    if (pcn == 0) { return; }
+    path_end_contour(1);
+    pen_ux = sub_x; pen_uy = sub_y;
+    pen_x = tx(sub_x, sub_y); pen_y = ty(sub_x, sub_y);
+}
+
+fn path_cubic(x1: float, y1: float, x2: float, y2: float, x3: float, y3: float) {
+    if (pcn == 0) { path_move(x1, y1); }
+    path_ensure();
+    let p0x = pen_x; let p0y = pen_y;
+    let p1x = tx(x1, y1); let p1y = ty(x1, y1);
+    let p2x = tx(x2, y2); let p2y = ty(x2, y2);
+    let p3x = tx(x3, y3); let p3y = ty(x3, y3);
+    let len = fabsf(p1x - p0x) + fabsf(p1y - p0y) + fabsf(p2x - p1x) + fabsf(p2y - p1y) + fabsf(p3x - p2x) + fabsf(p3y - p2y);
+    var n = 3 + int(len / 5.0);
+    if (n > 48) { n = 48; }
+    for (i in 1..n + 1) {
+        let t = float(i) / float(n);
+        let u = 1.0 - t;
+        let a = u * u * u; let b = 3.0 * u * u * t; let c = 3.0 * u * t * t; let d = t * t * t;
+        path_pt(a * p0x + b * p1x + c * p2x + d * p3x, a * p0y + b * p1y + c * p2y + d * p3y);
+    }
+    pen_x = p3x; pen_y = p3y; pen_ux = x3; pen_uy = y3;
+}
+
+fn path_quad(x1: float, y1: float, x2: float, y2: float) {
+    let x0 = pen_ux; let y0 = pen_uy;
+    path_cubic(x0 + (x1 - x0) * 2.0 / 3.0, y0 + (y1 - y0) * 2.0 / 3.0, x2 + (x1 - x2) * 2.0 / 3.0, y2 + (y1 - y2) * 2.0 / 3.0, x2, y2);
+}
+
+/// SVG elliptical arc from the current point
+fn path_arc(rx0: float, ry0: float, rot: float, large: int, sweep: int, x: float, y: float) {
+    let x0 = pen_ux; let y0 = pen_uy;
+    var rx = fabsf(rx0); var ry = fabsf(ry0);
+    if (rx == 0.0 || ry == 0.0 || (x0 == x && y0 == y)) { path_line(x, y); return; }
+    let phi = rot * 3.14159265358979 / 180.0;
+    let cp = cos(phi); let sp = sin(phi);
+    let dx = (x0 - x) / 2.0; let dy = (y0 - y) / 2.0;
+    let x1p = cp * dx + sp * dy; let y1p = 0.0 - sp * dx + cp * dy;
+    let lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+    if (lam > 1.0) { let s = fsqrt(lam); rx = rx * s; ry = ry * s; }
+    let num = rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p;
+    let den = rx * rx * y1p * y1p + ry * ry * x1p * x1p;
+    var co = 0.0;
+    if (den != 0.0 && num > 0.0) { co = fsqrt(num / den); }
+    if (large == sweep) { co = 0.0 - co; }
+    let cxp = co * rx * y1p / ry;
+    let cyp = 0.0 - co * ry * x1p / rx;
+    let cx = cp * cxp - sp * cyp + (x0 + x) / 2.0;
+    let cy = sp * cxp + cp * cyp + (y0 + y) / 2.0;
+    let th1 = atan2((y1p - cyp) / ry, (x1p - cxp) / rx);
+    let th2 = atan2((0.0 - y1p - cyp) / ry, (0.0 - x1p - cxp) / rx);
+    var dth = th2 - th1;
+    let pi = 3.14159265358979;
+    if (sweep == 0 && dth > 0.0) { dth = dth - 2.0 * pi; }
+    if (sweep != 0 && dth < 0.0) { dth = dth + 2.0 * pi; }
+    let sc = fmaxf(fabsf(cur_m.a) + fabsf(cur_m.c), fabsf(cur_m.b) + fabsf(cur_m.d));
+    var n = 4 + int(fabsf(dth) * fmaxf(rx, ry) * sc / 3.0);
+    if (n > 90) { n = 90; }
+    for (i in 1..n + 1) {
+        let t = th1 + dth * float(i) / float(n);
+        let ex = rx * cos(t); let ey = ry * sin(t);
+        path_line(cp * ex - sp * ey + cx, sp * ex + cp * ey + cy);
+    }
+    pen_ux = x; pen_uy = y;
+}
+
+fn path_rect(x: float, y: float, w: float, h: float, r0: float) {
+    var r = r0;
+    if (r > w / 2.0) { r = w / 2.0; }
+    if (r > h / 2.0) { r = h / 2.0; }
+    if (r <= 0.0) {
+        path_move(x, y); path_line(x + w, y); path_line(x + w, y + h); path_line(x, y + h); path_close();
+        return;
+    }
+    let k = 0.5522847 * r;
+    path_move(x + r, y);
+    path_line(x + w - r, y);
+    path_cubic(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+    path_line(x + w, y + h - r);
+    path_cubic(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+    path_line(x + r, y + h);
+    path_cubic(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+    path_line(x, y + r);
+    path_cubic(x, y + r - k, x + r - k, y, x + r, y);
+    path_close();
+}
+
+fn path_ellipse(cx: float, cy: float, rx: float, ry: float) {
+    let kx = 0.5522847 * rx; let ky = 0.5522847 * ry;
+    path_move(cx + rx, cy);
+    path_cubic(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry);
+    path_cubic(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy);
+    path_cubic(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry);
+    path_cubic(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy);
+    path_close();
+}
+
+// ---- SVG path data
+
+fn pd_skip(d: *u8, i: int) -> int {
+    var k = i;
+    while (d[k] == 32 || d[k] == ',' || d[k] == 10 || d[k] == 9 || d[k] == 13) { k++; }
+    return k;
+}
+
+var pd_pos: int;
+
+/// parses one number at d[pd_pos...]; advances pd_pos
+fn pd_num(d: *u8) -> float {
+    var i = pd_skip(d, pd_pos);
+    var neg = false;
+    if (d[i] == '-') { neg = true; i++; } else if (d[i] == '+') { i++; }
+    var v = 0.0;
+    while (d[i] >= '0' && d[i] <= '9') { v = v * 10.0 + float(d[i] - '0'); i++; }
+    if (d[i] == '.') {
+        i++;
+        var sc = 0.1;
+        while (d[i] >= '0' && d[i] <= '9') { v = v + float(d[i] - '0') * sc; sc = sc / 10.0; i++; }
+    }
+    if (d[i] == 'e' || d[i] == 'E') {
+        i++;
+        var en = false;
+        if (d[i] == '-') { en = true; i++; } else if (d[i] == '+') { i++; }
+        var e = 0;
+        while (d[i] >= '0' && d[i] <= '9') { e = e * 10 + (d[i] - '0'); i++; }
+        var m = 1.0;
+        for (k in 0..e) { m = m * 10.0; }
+        if (en) { v = v / m; } else { v = v * m; }
+    }
+    pd_pos = i;
+    return neg ? 0.0 - v : v;
+}
+
+fn pd_is_num_start(d: *u8, i: int) -> bool {
+    let k = pd_skip(d, i);
+    let c = d[k];
+    return (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.';
+}
+
+/// adds an SVG path-data string to the path buffer (transformed by cur_m)
+fn path_from_d(d: *u8) {
+    pd_pos = 0;
+    var cmd = 0;
+    var cx = 0.0; var cy = 0.0;          // current point (user)
+    var lcx = 0.0; var lcy = 0.0;        // last control point
+    var lastc = 0;
+    while (true) {
+        let k = pd_skip(d, pd_pos);
+        if (d[k] == 0) { break; }
+        let ch = d[k] as int;
+        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) { cmd = ch; pd_pos = k + 1; }
+        else if (cmd == 0) { break; }
+        else if (cmd == 'M') { cmd = 'L'; } else if (cmd == 'm') { cmd = 'l'; }
+        let rel = cmd >= 'a';
+        let up = rel ? cmd - 32 : cmd;
+        if (up == 'Z') { path_close(); cx = sub_x; cy = sub_y; lastc = 0; if (!pd_is_num_start(d, pd_pos)) { cmd = 'Z'; } continue; }
+        if (up == 'M') {
+            var x = pd_num(d); var y = pd_num(d);
+            if (rel) { x = x + cx; y = y + cy; }
+            path_move(x, y);
+            cx = x; cy = y; lastc = 0;
+        } else if (up == 'L') {
+            var x = pd_num(d); var y = pd_num(d);
+            if (rel) { x = x + cx; y = y + cy; }
+            path_line(x, y); cx = x; cy = y; lastc = 0;
+        } else if (up == 'H') {
+            var x = pd_num(d); if (rel) { x = x + cx; }
+            path_line(x, cy); cx = x; lastc = 0;
+        } else if (up == 'V') {
+            var y = pd_num(d); if (rel) { y = y + cy; }
+            path_line(cx, y); cy = y; lastc = 0;
+        } else if (up == 'C') {
+            var x1 = pd_num(d); var y1 = pd_num(d); var x2 = pd_num(d); var y2 = pd_num(d); var x = pd_num(d); var y = pd_num(d);
+            if (rel) { x1 = x1 + cx; y1 = y1 + cy; x2 = x2 + cx; y2 = y2 + cy; x = x + cx; y = y + cy; }
+            path_cubic(x1, y1, x2, y2, x, y); lcx = x2; lcy = y2; cx = x; cy = y; lastc = 'C';
+        } else if (up == 'S') {
+            var x2 = pd_num(d); var y2 = pd_num(d); var x = pd_num(d); var y = pd_num(d);
+            if (rel) { x2 = x2 + cx; y2 = y2 + cy; x = x + cx; y = y + cy; }
+            var x1 = cx; var y1 = cy;
+            if (lastc == 'C') { x1 = 2.0 * cx - lcx; y1 = 2.0 * cy - lcy; }
+            path_cubic(x1, y1, x2, y2, x, y); lcx = x2; lcy = y2; cx = x; cy = y; lastc = 'C';
+        } else if (up == 'Q') {
+            var x1 = pd_num(d); var y1 = pd_num(d); var x = pd_num(d); var y = pd_num(d);
+            if (rel) { x1 = x1 + cx; y1 = y1 + cy; x = x + cx; y = y + cy; }
+            path_quad(x1, y1, x, y); lcx = x1; lcy = y1; cx = x; cy = y; lastc = 'Q';
+        } else if (up == 'T') {
+            var x = pd_num(d); var y = pd_num(d);
+            if (rel) { x = x + cx; y = y + cy; }
+            var x1 = cx; var y1 = cy;
+            if (lastc == 'Q') { x1 = 2.0 * cx - lcx; y1 = 2.0 * cy - lcy; }
+            path_quad(x1, y1, x, y); lcx = x1; lcy = y1; cx = x; cy = y; lastc = 'Q';
+        } else if (up == 'A') {
+            let rx = pd_num(d); let ry = pd_num(d); let rot = pd_num(d);
+            let la = int(pd_num(d)); let sw = int(pd_num(d));
+            var x = pd_num(d); var y = pd_num(d);
+            if (rel) { x = x + cx; y = y + cy; }
+            path_arc(rx, ry, rot, la, sw, x, y); cx = x; cy = y; lastc = 0;
+        } else { break; }
+        pen_ux = cx; pen_uy = cy;
+    }
+}

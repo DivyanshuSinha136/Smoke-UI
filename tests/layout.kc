@@ -1,0 +1,125 @@
+import "../smoke_ui.kc";
+import "check.kc";
+
+fn rect_x(id: int) -> int { return ui_widget(id)->x; }
+fn rect_y(id: int) -> int { return ui_widget(id)->y; }
+fn rect_w(id: int) -> int { return ui_widget(id)->w; }
+fn rect_h(id: int) -> int { return ui_widget(id)->h; }
+
+fn main() -> int {
+    // --- stacks, gap, padding
+    ui_init("layout", 600, 400);
+    let a = ui_button("A"); let b = ui_button("B");
+    su_layout();
+    check_eq(rect_x(a), 20, "root padding left");
+    check_eq(rect_y(a), 20, "root padding top");
+    check_eq(rect_h(a), 38, "button height");
+    check_eq(rect_y(b), 20 + 38 + 12, "vstack gap");
+    check(rect_w(a) < 120, "buttons keep their natural width in a vstack");
+
+    // --- hstack with a spacer pushes the last child to the right edge
+    ui_init("layout2", 600, 400);
+    ui_hstack(8);
+    let l = ui_button("Left"); ui_spacer(); let r = ui_button("Right");
+    ui_end();
+    su_layout();
+    check_eq(rect_x(l), 20, "left button at the left padding");
+    check_eq(rect_x(r) + rect_w(r), 600 - 20, "spacer pushes right button to the right edge");
+    check_eq(rect_y(l), rect_y(r), "same row");
+
+    // --- two growing columns split the space evenly
+    ui_init("layout3", 700, 400);
+    ui_hstack(20); ui_grow(ui_last(), 1);
+    let c1 = ui_vstack(8); ui_grow(c1, 1); ui_label("one"); ui_end();
+    let c2 = ui_vstack(8); ui_grow(c2, 1); ui_paragraph("a long paragraph of text that would like to be wide but must wrap inside its column when the window is small"); ui_end();
+    ui_end();
+    su_layout();
+    check(su_abs(rect_w(c1) - rect_w(c2)) <= 1, "equal columns despite different content");
+    check_eq(rect_w(c1) + rect_w(c2) + 20, 700 - 40, "columns fill the row");
+    check(rect_x(c2) == rect_x(c1) + rect_w(c1) + 20, "gap between columns");
+    let para = ui_first_child(c2);
+    check(rect_h(para) >= 40, "paragraph wrapped to several lines");
+    check(rect_w(para) <= rect_w(c2), "paragraph stays inside its column");
+
+    // --- grid
+    ui_init("layout4", 600, 400);
+    ui_grid(2, 10);
+    let g1 = ui_button("1"); let g2 = ui_button("2"); let g3 = ui_button("3"); let g4 = ui_button("4");
+    ui_end();
+    su_layout();
+    check_eq(rect_y(g1), rect_y(g2), "grid row 1");
+    check_eq(rect_y(g3), rect_y(g4), "grid row 2");
+    check(rect_y(g3) > rect_y(g1), "second row below");
+    check(rect_x(g2) > rect_x(g1), "second column right");
+    check_eq(rect_w(g1) + rect_w(g2) + 10, 600 - 40, "grid columns fill the width");
+
+    // --- hidden widgets take no space; showing them brings the space back
+    ui_init("layout5", 600, 400);
+    let h1 = ui_button("x"); let h2 = ui_button("y"); let h3 = ui_button("z");
+    ui_hide(h2);
+    su_layout();
+    check_eq(rect_y(h3), 20 + 38 + 12, "hidden widget collapses");
+    ui_show(h2); su_layout();
+    check_eq(rect_y(h3), 20 + 2 * (38 + 12), "shown again");
+
+    // --- alignment / justification
+    ui_init("layout6", 600, 400);
+    let row = ui_hstack(0); ui_justify(row, JUST_CENTER);
+    let j1 = ui_button("abc");
+    ui_end();
+    su_layout();
+    check(su_abs((rect_x(j1) + rect_w(j1) / 2) - 300) <= 1, "centred child");
+    let col = ui_vstack(0); ui_align(col, ALIGN_END);
+    let e1 = ui_button("end");
+    ui_end();
+    su_layout();
+    check_eq(rect_x(e1) + rect_w(e1), 600 - 20, "end-aligned child");
+    ui_self_align(e1, ALIGN_STRETCH); su_layout();
+    check_eq(rect_w(e1), 560, "stretched child");
+
+    // --- fixed sizes win
+    ui_init("layout7", 600, 400);
+    let f = ui_button("fixed"); ui_size(f, 200, 60);
+    su_layout();
+    check_eq(rect_w(f), 200, "fixed width"); check_eq(rect_h(f), 60, "fixed height");
+
+    // --- scroll area: content taller than the viewport scrolls and clamps
+    ui_init("layout8", 400, 300);
+    let sc = ui_scroll();
+    for (i in 0..20) { ui_label("row"); }
+    ui_end();
+    ui_grow(sc, 1);
+    su_layout();
+    check(ui_widget(sc)->content_h > rect_h(sc), "content taller than the viewport");
+    check_eq(rect_h(sc), 300 - 40, "scroll fills the window");
+    ev_wheel(100, 100, 100);
+    su_tween_step(16, false);
+    check(ui_widget(sc)->scroll > 0 && ui_widget(sc)->scroll < 100, "wheel scrolling eases instead of jumping");
+    su_tween_step(1000, true);
+    check_eq(ui_widget(sc)->scroll, 100, "wheel scrolls");
+    ev_wheel(100000, 100, 100); su_tween_step(1000, true);
+    check_eq(ui_widget(sc)->scroll, ui_widget(sc)->content_h - rect_h(sc), "scroll clamps at the end");
+    ev_wheel(-100000, 100, 100); su_tween_step(1000, true);
+    check_eq(ui_widget(sc)->scroll, 0, "scroll clamps at the start");
+
+    // --- resize relayouts
+    ui_init("layout9", 600, 400);
+    let p = ui_paragraph("one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen");
+    su_layout();
+    let h_wide = rect_h(p);
+    ev_resize(260, 400); su_layout();
+    check(rect_h(p) > h_wide, "narrower window wraps more");
+    check_eq(g_w, 260, "viewport width updated");
+
+    // --- removing
+    ui_init("layout10", 600, 400);
+    let box = ui_vstack(4); ui_label("a"); ui_label("b"); ui_end();
+    ui_clear(box);
+    check_eq(ui_first_child(box), 0, "ui_clear empties a container");
+    let n1 = ui_button("n");
+    ui_remove(n1);
+    su_layout();
+    check_eq(ui_widget(n1)->alive, 0, "ui_remove kills the widget");
+    if (t_fail == 0) { printf("layout: %d checks passed\n", t_n); }
+    return t_done();
+}

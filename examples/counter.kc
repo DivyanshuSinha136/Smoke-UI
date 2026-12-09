@@ -1,0 +1,47 @@
+// examples/counter.kc -- a small interactive app: buttons, a text input, a switch, a slider and live labels.
+import "smoke_ui.kc";
+
+var count: int;
+var big: int;
+var greet: int;
+var name_in: int;
+var level_lbl: int;
+
+fn show() { ui_set_text(big, sprintf("%d", count)); ui_play(big, PL_BOUNCE); }
+fn on_inc(w: int) { count++; show(); }
+fn on_dec(w: int) { count--; show(); }
+fn on_reset(w: int) { count = 0; show(); ui_toast("Counter reset", TONE_INFO, 1800); }
+fn on_name(w: int) { ui_set_text(greet, sprintf("Hello, %s!", ui_text(w))); }
+fn on_dark(w: int) { ui_theme(ui_checked(w) ? THEME_SMOKE : THEME_ASH); }
+fn on_level(w: int) { ui_set_text(level_lbl, sprintf("Level %d", ui_value(w))); }
+
+fn main() -> int {
+    ui_init("Smoke UI counter", 520, 560);
+    ui_vstack(16); ui_grow(ui_last(), 1);
+        ui_hstack(10);
+            ui_icon("smoke", 26); ui_tone(ui_last(), TONE_ACCENT);
+            ui_title("Counter");
+            ui_spacer();
+            let dk = ui_switch("Dark", true); ui_on_change(dk, on_dark);
+        ui_end();
+        ui_card();
+            ui_overline("Total");
+            big = ui_display("0"); ui_tone(big, TONE_ACCENT);
+            ui_hstack(10);
+                let m = ui_button_icon("Remove", "minus"); ui_variant(m, B_SECONDARY); ui_on_click(m, on_dec);
+                let p = ui_button_icon("Add", "plus"); ui_on_click(p, on_inc);
+                ui_spacer();
+                let r = ui_button("Reset"); ui_variant(r, B_GHOST); ui_on_click(r, on_reset);
+            ui_end();
+        ui_end();
+        ui_card();
+            ui_overline("Say hello");
+            name_in = ui_input("Type your name"); ui_on_change(name_in, on_name);
+            greet = ui_label("Hello, stranger!");
+            level_lbl = ui_caption("Level 40");
+            let sl = ui_slider(0, 100, 40); ui_on_change(sl, on_level);
+        ui_end();
+    ui_end();
+    ui_run();
+    return 0;
+}

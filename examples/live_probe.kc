@@ -1,0 +1,13 @@
+// examples/live_probe.kc -- runs the animated dashboard for 3 seconds and reports the renderer and the average frame cost.
+import "smoke_ui.kc";
+fn quit(a: int) { println(f"{ui_render_path()}: {ui_frame_ms()} ms per frame, {ui_present_path()}"); ui_window_close(); }
+fn main() -> int {
+    ui_init("live", 1000, 700);
+    ui_heading("live");
+    ui_hstack(10);
+      ui_ring(70, 80); ui_spinner(32); ui_progress(-1);
+    ui_end();
+    ui_after(3000, quit, 0);
+    ui_run();
+    return 0;
+}

@@ -1,0 +1,123 @@
+// core/sys.kc -- the small platform layer: time, files, environment, sleeping.
+//   Linux: raw system calls.   Windows: kernel32.dll.
+
+#ifdef __WINDOWS__
+extern fn GetTickCount64() -> int from "kernel32.dll";
+extern fn Sleep(ms: int) -> int from "kernel32.dll";
+extern fn CreateFileA(name: *u8, access: int, share: int, sec: int, disp: int, flags: int, tmpl: int) -> int from "kernel32.dll";
+extern fn WriteFile(h: int, buf: *u8, n: int, written: *int, ov: int) -> int from "kernel32.dll";
+extern fn ReadFile(h: int, buf: *u8, n: int, got: *int, ov: int) -> int from "kernel32.dll";
+extern fn GetFileSize(h: int, hi: *int) -> int from "kernel32.dll";
+extern fn CloseHandle(h: int) -> int from "kernel32.dll";
+extern fn GetEnvironmentVariableA(name: *u8, buf: *u8, n: int) -> int from "kernel32.dll";
+
+fn su_now_ms() -> int { return GetTickCount64(); }
+fn su_sleep_ms(ms: int) { if (ms > 0) { Sleep(ms); } }
+
+fn su_write_file(path: *u8, buf: *u8, n: int) -> bool {
+    let h = CreateFileA(path, 0x40000000, 0, 0, 2, 0x80, 0);
+    if (h == -1 || h == 0) { return false; }
+    var done = 0;
+    var ok = true;
+    while (done < n) {
+        var w = 0;
+        if (WriteFile(h, buf + done, n - done, &w, 0) == 0 || w == 0) { ok = false; break; }
+        done = done + w;
+    }
+    CloseHandle(h);
+    return ok;
+}
+
+/// whole file into a new heap buffer (NUL-terminated); *len gets the size; null when it cannot be read
+fn su_read_file(path: *u8, len: *int) -> *u8 {
+    let h = CreateFileA(path, 0x80000000, 1, 0, 3, 0x80, 0);
+    if (h == -1 || h == 0) { return null; }
+    let n = GetFileSize(h, null) & 0xFFFFFFFF;
+    let b = alloc(n + 1) as *u8;
+    var got = 0; var done = 0;
+    while (done < n) { if (ReadFile(h, b + done, n - done, &got, 0) == 0 || got == 0) { break; } done = done + got; }
+    CloseHandle(h);
+    b[done] = 0;
+    *len = done;
+    return b;
+}
+
+fn su_getenv(name: *u8) -> *u8 {
+    var buf: u8[512];
+    let n = GetEnvironmentVariableA(name, &buf[0], 511);
+    if (n <= 0 || n > 511) { return null; }
+    return su_str_dup(&buf[0]);
+}
+#else
+fn su_now_ms() -> int {
+    var ts: int[2];
+    syscall(228, 1, &ts[0]);                     // clock_gettime(CLOCK_MONOTONIC)
+    return ts[0] * 1000 + ts[1] / 1000000;
+}
+
+fn su_sleep_ms(ms: int) {
+    if (ms <= 0) { return; }
+    var ts: int[2];
+    ts[0] = ms / 1000; ts[1] = (ms % 1000) * 1000000;
+    syscall(35, &ts[0], 0);                      // nanosleep
+}
+
+fn su_write_file(path: *u8, buf: *u8, n: int) -> bool {
+    let fd = syscall(2, path, 0x241, 420);       // open(O_WRONLY|O_CREAT|O_TRUNC, 0644)
+    if (fd < 0) { return false; }
+    var done = 0;
+    var ok = true;
+    while (done < n) {
+        let w = syscall(1, fd, buf + done, n - done);
+        if (w <= 0) { ok = false; break; }
+        done = done + w;
+    }
+    syscall(3, fd);
+    return ok;
+}
+
+fn su_read_file(path: *u8, len: *int) -> *u8 {
+    let fd = syscall(2, path, 0, 0);
+    if (fd < 0) { return null; }
+    var cap = 65536;
+    var b = alloc(cap + 1) as *u8;
+    var n = 0;
+    while (true) {
+        if (n == cap) {
+            let nb = alloc(cap * 2 + 1) as *u8;
+            memcpy(nb, b, n);
+            free(b); b = nb; cap = cap * 2;
+        }
+        let r = syscall(0, fd, b + n, cap - n);
+        if (r <= 0) { break; }
+        n = n + r;
+    }
+    syscall(3, fd);
+    b[n] = 0;
+    *len = n;
+    return b;
+}
+
+var su_environ: *u8;
+var su_environ_len: int;
+
+/// environment variable (a new string) read from /proc/self/environ; null when unset
+fn su_getenv(name: *u8) -> *u8 {
+    if (su_environ == null) { su_environ = su_read_file("/proc/self/environ", &su_environ_len); }
+    if (su_environ == null) { return null; }
+    let nl = strlen(name);
+    var i = 0;
+    while (i < su_environ_len) {
+        var j = i;
+        while (j < su_environ_len && su_environ[j] != 0) { j++; }
+        if (j - i > nl && su_environ[i + nl] == '=' && memcmp(su_environ + i, name, nl) == 0) {
+            let r = alloc(j - i - nl) as *u8;
+            memcpy(r, su_environ + i + nl + 1, j - i - nl - 1);
+            r[j - i - nl - 1] = 0;
+            return r;
+        }
+        i = j + 1;
+    }
+    return null;
+}
+#endif

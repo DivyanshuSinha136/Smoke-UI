@@ -1,0 +1,61 @@
+// examples/animations.kc -- the animation baseline: entrance presets, ambient loops, one-shot plays, and your own SMIL.
+import "smoke_ui.kc";
+
+var targets: int[5];
+
+fn play_shake(w: int) { ui_play(targets[0], PL_SHAKE); }
+fn play_bounce(w: int) { ui_play(targets[1], PL_BOUNCE); }
+fn play_pulse(w: int) { ui_play(targets[2], PL_PULSE); }
+fn play_flash(w: int) { ui_play(targets[3], PL_FLASH); }
+fn play_wobble(w: int) { ui_play(targets[4], PL_WOBBLE); }
+
+fn main() -> int {
+    ui_init("Animations", 900, 640);
+    ui_vstack(14); ui_grow(ui_last(), 1);
+        ui_heading("Animation baseline");
+        ui_caption("Every widget enters with a preset; loops run forever; one-shots replay on demand. All of it is SMIL in the SVG scene.");
+        ui_card();
+            ui_overline("Entrance presets (staggered)");
+            ui_hstack(10);
+                let names = "Fade|Rise|Drop|Left|Right|Zoom|Pop";
+                for (i in 0..7) {
+                    var l = 0; let st = su_item(names, i, &l);
+                    let nm = alloc(l + 1) as *u8; memcpy(nm, names + st, l); nm[l] = 0;
+                    let c = ui_chip(nm);
+                    ui_enter(c, i + 1, 120 * i);
+                }
+            ui_end();
+        ui_end();
+        ui_card();
+            ui_overline("Ambient loops");
+            ui_hstack(30);
+                let a = ui_icon("flame", 36); ui_tone(a, TONE_ACCENT); ui_loop(a, LP_PULSE);
+                let b = ui_icon("wind", 36); ui_tone(b, TONE_INFO); ui_loop(b, LP_FLOAT);
+                let c = ui_icon("refresh", 36); ui_tone(c, TONE_OK); ui_loop(c, LP_SPIN);
+                let d = ui_icon("bell", 36); ui_tone(d, TONE_WARN); ui_loop(d, LP_BLINK);
+                let e = ui_icon("heart", 36); ui_tone(e, TONE_DANGER); ui_loop(e, LP_BREATHE);
+                ui_spinner(36); ui_progress(-1); ui_width(ui_last(), 160);
+            ui_end();
+        ui_end();
+        ui_card();
+            ui_overline("One-shots (press the buttons)");
+            ui_hstack(12);
+                targets[0] = ui_badge("shake", TONE_DANGER); targets[1] = ui_badge("bounce", TONE_OK); targets[2] = ui_badge("pulse", TONE_ACCENT);
+                targets[3] = ui_badge("flash", TONE_WARN); targets[4] = ui_badge("wobble", TONE_INFO);
+            ui_end();
+            ui_hstack(8);
+                let b1 = ui_button("Shake"); ui_on_click(b1, play_shake);
+                let b2 = ui_button("Bounce"); ui_on_click(b2, play_bounce);
+                let b3 = ui_button("Pulse"); ui_on_click(b3, play_pulse);
+                let b4 = ui_button("Flash"); ui_on_click(b4, play_flash);
+                let b5 = ui_button("Wobble"); ui_on_click(b5, play_wobble);
+            ui_end();
+        ui_end();
+        ui_card();
+            ui_overline("Your own SVG + SMIL (ui_svg)");
+            ui_svg("<circle cx='60' cy='40' r='14' fill='#ff7a3d'><animate attributeName='cx' values='60;300;60' dur='3s' repeatCount='indefinite' calcMode='spline' keySplines='.45 0 .55 1;.45 0 .55 1'/><animate attributeName='r' values='14;22;14' dur='1.5s' repeatCount='indefinite'/></circle><rect x='20' y='72' width='320' height='3' rx='1.5' fill='#6aa7e8' opacity='.4'/>", 360, 84);
+        ui_end();
+    ui_end();
+    ui_run();
+    return 0;
+}

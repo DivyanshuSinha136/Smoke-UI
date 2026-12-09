@@ -1,0 +1,599 @@
+// core/raster.kc -- fills, strokes, gradients and text on top of core/gfx.kc
+
+// ------------------------------------------------------------------ paints
+
+const PK_SOLID = 0;
+const PK_LINEAR = 1;
+const PK_RADIAL = 2;
+
+var pt_kind: int;
+var pt_color: int;                 // solid colour 0xRRGGBB
+var pt_alpha: float = 1.0;         // paint opacity (fill-opacity)
+var pt_lighten: int;               // permille added toward white (hover) / negative toward black (press)
+var gr_x1: float; var gr_y1: float; var gr_x2: float; var gr_y2: float; var gr_r: float;
+var gr_n: int;
+var gr_off: float[8];
+var gr_col: int[8];
+var gr_op: float[8];
+
+fn gr_eval(px: float, py: float, out_a: *float) -> int {
+    var t = 0.0;
+    if (pt_kind == PK_LINEAR) {
+        let dx = gr_x2 - gr_x1; let dy = gr_y2 - gr_y1;
+        let l2 = dx * dx + dy * dy;
+        if (l2 > 0.0) { t = ((px - gr_x1) * dx + (py - gr_y1) * dy) / l2; }
+    } else {
+        let dx = px - gr_x1; let dy = py - gr_y1;
+        if (gr_r > 0.0) { t = fsqrt(dx * dx + dy * dy) / gr_r; }
+    }
+    if (t < 0.0) { t = 0.0; }
+    if (t > 1.0) { t = 1.0; }
+    if (gr_n == 0) { *out_a = 0.0; return 0; }
+    if (t <= gr_off[0]) { *out_a = gr_op[0]; return gr_col[0]; }
+    for (i in 1..gr_n) {
+        if (t <= gr_off[i]) {
+            let span = gr_off[i] - gr_off[i - 1];
+            var k = 0.0;
+            if (span > 0.0) { k = (t - gr_off[i - 1]) / span; }
+            let c0 = gr_col[i - 1]; let c1 = gr_col[i];
+            let r = float(col_r(c0)) + (float(col_r(c1)) - float(col_r(c0))) * k;
+            let g = float(col_g(c0)) + (float(col_g(c1)) - float(col_g(c0))) * k;
+            let b = float(col_b(c0)) + (float(col_b(c1)) - float(col_b(c0))) * k;
+            *out_a = gr_op[i - 1] + (gr_op[i] - gr_op[i - 1]) * k;
+            return col_rgb(int(r), int(g), int(b));
+        }
+    }
+    *out_a = gr_op[gr_n - 1];
+    return gr_col[gr_n - 1];
+}
+
+// ------------------------------------------------------------------ fill (signed-area accumulation)
+
+var acc: *float;
+var acc_cap: int;
+var ac_w: int; var ac_h: int;      // accumulation window size
+var ac_x0: int; var ac_y0: int;    // its origin in device pixels
+
+fn acc_line(x0: float, y0: float, x1: float, y1: float) {
+    if (y0 == y1) { return; }
+    var ax = x0; var ay = y0; var bx = x1; var by = y1;
+    var dir = 1.0;
+    if (ay > by) { ax = x1; ay = y1; bx = x0; by = y0; dir = -1.0; }
+    let dxdy = (bx - ax) / (by - ay);
+    var x = ax;
+    if (ay < 0.0) { x = x - ay * dxdy; }
+    var y = ffloor(fmaxf(ay, 0.0));
+    let yend = su_min(ac_h, fceil(by));
+    let wf = float(ac_w);
+    while (y < yend) {
+        let row = y * (ac_w + 2);
+        let dy = fminf(float(y + 1), by) - fmaxf(float(y), ay);
+        let xn = x + dxdy * dy;
+        let d = dy * dir;
+        var xa = x; var xb = xn;
+        if (xa > xb) { xa = xn; xb = x; }
+        // clamp into the window: area left of it counts fully, right of it not at all
+        if (xb <= 0.0) { acc[row] = acc[row] + d; }
+        else if (xa >= wf) { }
+        else {
+            if (xa < 0.0 || xb > wf) {
+                // split the part inside from the parts outside (approximate by clamping, keeps winding exact)
+                var ca = xa; var cb = xb;
+                if (ca < 0.0) { ca = 0.0; }
+                if (cb > wf) { cb = wf; }
+                let span = xb - xa;
+                var inside = d;
+                if (span > 0.0) { inside = d * (cb - ca) / span; }
+                if (xa < 0.0 && span > 0.0) { acc[row] = acc[row] + d * (0.0 - xa) / span; }
+                xa = ca; xb = cb;
+                acc_cell(row, xa, xb, inside);
+            } else { acc_cell(row, xa, xb, d); }
+        }
+        x = xn;
+        y++;
+    }
+}
+
+fn acc_cell(row: int, xa: float, xb: float, d: float) {
+    let x0f = float(ffloor(xa));
+    let x0i = int(x0f);
+    let x1c = fceil(xb);
+    if (x1c <= x0i + 1) {
+        let xmf = 0.5 * (xa + xb) - x0f;
+        acc[row + x0i] = acc[row + x0i] + d - d * xmf;
+        acc[row + x0i + 1] = acc[row + x0i + 1] + d * xmf;
+    } else {
+        let s = 1.0 / (xb - xa);
+        let x0fr = xa - x0f;
+        let a0 = 0.5 * s * (1.0 - x0fr) * (1.0 - x0fr);
+        let x1fr = xb - float(x1c) + 1.0;
+        let am = 0.5 * s * x1fr * x1fr;
+        acc[row + x0i] = acc[row + x0i] + d * a0;
+        if (x1c == x0i + 2) {
+            acc[row + x0i + 1] = acc[row + x0i + 1] + d * (1.0 - a0 - am);
+        } else {
+            let a1 = s * (1.5 - x0fr);
+            acc[row + x0i + 1] = acc[row + x0i + 1] + d * (a1 - a0);
+            var xi = x0i + 2;
+            while (xi < x1c - 1) { acc[row + xi] = acc[row + xi] + d * s; xi++; }
+            let a2 = a1 + float(x1c - x0i - 3) * s;
+            acc[row + x1c - 1] = acc[row + x1c - 1] + d * (1.0 - a2 - am);
+        }
+        acc[row + x1c] = acc[row + x1c] + d * am;
+    }
+}
+
+/// blends the current paint over the pixel with coverage cov (0..1)
+fn px_blend(x: int, y: int, cov: float) {
+    var col = pt_color;
+    var a = cov * g_alpha * pt_alpha;
+    if (pt_kind != PK_SOLID) {
+        var ga = 1.0;
+        col = gr_eval(float(x) + 0.5, float(y) + 0.5, &ga);
+        a = a * ga;
+    }
+    if (pt_lighten > 0) { col = col_mix(col, 0xffffff, pt_lighten); }
+    else if (pt_lighten < 0) { col = col_mix(col, 0x000000, 0 - pt_lighten); }
+    let ia = int(a * 256.0);
+    if (ia <= 0) { return; }
+    let i = y * gfx_w + x;
+    if (ia >= 256) { gfx_px[i] = (col | 0xFF000000) as u32; return; }
+    let dst = gfx_px[i] as int;
+    if (gfx_alpha != 0) {
+        // premultiplied ARGB (translucent windows): out = src*a + dst*(1-a), alpha included
+        let da = (dst >> 24) & 255;
+        let dr0 = (dst >> 16) & 255; let dg0 = (dst >> 8) & 255; let db0 = dst & 255;
+        let inv = 256 - ia;
+        let r2 = (col_r(col) * ia + dr0 * inv) >> 8;
+        let g2 = (col_g(col) * ia + dg0 * inv) >> 8;
+        let b2 = (col_b(col) * ia + db0 * inv) >> 8;
+        var a2 = (255 * ia + da * inv) >> 8;
+        if (a2 > 255) { a2 = 255; }
+        gfx_px[i] = ((a2 << 24) | (r2 << 16) | (g2 << 8) | b2) as u32;
+        return;
+    }
+    let dr = (dst >> 16) & 255; let dg = (dst >> 8) & 255; let db = dst & 255;
+    let r = dr + (((col_r(col) - dr) * ia) >> 8);
+    let g = dg + (((col_g(col) - dg) * ia) >> 8);
+    let b = db + (((col_b(col) - db) * ia) >> 8);
+    gfx_px[i] = (0xFF000000 | (r << 16) | (g << 8) | b) as u32;
+}
+
+/// fills the path buffer (all contours, implicitly closed) with the current paint, non-zero rule
+fn fill_path() {
+    if (pn < 3 || pcn == 0) { return; }
+    if (gpu_on != 0) { glr_fill(); return; }
+    var minx = pp[0]; var maxx = pp[0]; var miny = pp[1]; var maxy = pp[1];
+    for (i in 1..pn) {
+        let x = pp[i * 2]; let y = pp[i * 2 + 1];
+        if (x < minx) { minx = x; } if (x > maxx) { maxx = x; }
+        if (y < miny) { miny = y; } if (y > maxy) { maxy = y; }
+    }
+    var x0 = su_max(clip_x0, ffloor(minx));
+    var y0 = su_max(clip_y0, ffloor(miny));
+    var x1 = su_min(clip_x1, fceil(maxx));
+    var y1 = su_min(clip_y1, fceil(maxy));
+    if (x1 <= x0 || y1 <= y0) { return; }
+    ac_w = x1 - x0; ac_h = y1 - y0; ac_x0 = x0; ac_y0 = y0;
+    let need = (ac_w + 2) * ac_h + 4;
+    if (need > acc_cap) {
+        if (acc != null) { free(acc); }
+        acc_cap = need * 2;
+        acc = alloc(acc_cap * 8) as *float;
+    } else { memset(acc as *u8, 0, need * 8); }
+    let ox = float(x0); let oy = float(y0);
+    for (c in 0..pcn) {
+        let s = pcs[c];
+        let e = c + 1 < pcn ? pcs[c + 1] : pn;
+        if (e - s < 2) { continue; }
+        for (i in s..e) {
+            let j = i + 1 < e ? i + 1 : s;
+            acc_line(pp[i * 2] - ox, pp[i * 2 + 1] - oy, pp[j * 2] - ox, pp[j * 2 + 1] - oy);
+        }
+    }
+    for (y in 0..ac_h) {
+        var sum = 0.0;
+        let row = y * (ac_w + 2);
+        for (x in 0..ac_w) {
+            sum = sum + acc[row + x];
+            var cov = fabsf(sum);
+            if (cov > 1.0) { cov = 1.0; }
+            if (cov > 0.004) { px_blend(x0 + x, y0 + y, cov); }
+        }
+    }
+}
+
+fn paint_solid(rgb: int, alpha: float) { pt_kind = PK_SOLID; pt_color = rgb; pt_alpha = alpha; }
+
+// ------------------------------------------------------------------ strokes
+
+var sk_w: float;                    // half width in device px
+var sk_round_cap: int = 1;
+var sk_round_join: int = 1;
+
+fn circle_add(cx: float, cy: float, r: float) {
+    var n = 8 + int(r * 1.6);
+    if (n > 40) { n = 40; }
+    path_move_dev(cx + r, cy);
+    for (i in 1..n) {
+        let t = 6.28318530718 * float(i) / float(n);
+        path_pt(cx + r * cos(t), cy + r * sin(t));
+    }
+    path_end_contour(1);
+}
+
+/// arc points around (cx, cy) from the offset vector (vx, vy) rotating by delta radians (exclusive of the start)
+fn arc_pts(cx: float, cy: float, vx: float, vy: float, delta: float) {
+    let r = fsqrt(vx * vx + vy * vy);
+    let a0 = atan2(vy, vx);
+    var n = 2 + int(fabsf(delta) * r / 2.5);
+    if (n > 24) { n = 24; }
+    for (i in 1..n + 1) {
+        let a = a0 + delta * float(i) / float(n);
+        path_pt(cx + r * cos(a), cy + r * sin(a));
+    }
+}
+
+/// one side of the outline of polyline sx[0..n): sgn = +1 walks forward on the left, -1 backward on the right.
+/// Joins are round on the outside, mitred on the inside; open ends get round or butt caps.
+fn stroke_side(sx: *float, n: int, closed: int, hw: float, sgn: float) {
+    for (k in 0..n) {
+        let i = sgn > 0.0 ? k : n - 1 - k;
+        let px = sx[i * 2]; let py = sx[i * 2 + 1];
+        var have_in = true; var have_out = true;
+        var ix = 0.0; var iy = 0.0; var ox = 0.0; var oy = 0.0;
+        // incoming / outgoing directions in walking order
+        var pi = sgn > 0.0 ? i - 1 : i + 1;
+        var ni = sgn > 0.0 ? i + 1 : i - 1;
+        if (closed != 0) { pi = (pi + n) % n; ni = (ni + n) % n; }
+        else { if (pi < 0 || pi >= n) { have_in = false; } if (ni < 0 || ni >= n) { have_out = false; } }
+        if (have_in) { ix = px - sx[pi * 2]; iy = py - sx[pi * 2 + 1]; let l = fsqrt(ix * ix + iy * iy); if (l < 0.00001) { have_in = false; } else { ix = ix / l; iy = iy / l; } }
+        if (have_out) { ox = sx[ni * 2] - px; oy = sx[ni * 2 + 1] - py; let l = fsqrt(ox * ox + oy * oy); if (l < 0.00001) { have_out = false; } else { ox = ox / l; oy = oy / l; } }
+        if (!have_in && !have_out) { continue; }
+        // left normal of a direction d is (-dy, dx); walking backward the "left" side is the original right side
+        if (!have_in) {
+            // start of the walk: butt edge point, no cap here (the cap belongs to the end of the walk)
+            path_pt(px + (0.0 - oy) * hw, py + ox * hw);
+            continue;
+        }
+        let nix = (0.0 - iy) * hw; let niy = ix * hw;
+        if (!have_out) {
+            path_pt(px + nix, py + niy);
+            if (sk_round_cap != 0) { arc_pts(px, py, nix, niy, 0.0 - 3.14159265); }
+            else { path_pt(px + nix + ix * 0.0, py + niy); }
+            continue;
+        }
+        let nox = (0.0 - oy) * hw; let noy = ox * hw;
+        let cross = ix * oy - iy * ox;
+        let dot = ix * ox + iy * oy;
+        if (cross > -0.001 && cross < 0.001 && dot > 0.0) { path_pt(px + nix, py + niy); continue; }
+        if (cross > 0.0) {
+            // turning toward the left side: inner corner
+            if (dot > -0.5) {
+                let k2 = 1.0 + (ix * ox + iy * oy);
+                path_pt(px + (nix + nox) / k2, py + (niy + noy) / k2);
+            } else { path_pt(px + nix, py + niy); path_pt(px + nox, py + noy); }
+        } else {
+            // outer corner: round join
+            path_pt(px + nix, py + niy);
+            var da = atan2(noy, nox) - atan2(niy, nix);
+            while (da > 3.14159265) { da = da - 6.28318531; }
+            while (da < -3.14159265) { da = da + 6.28318531; }
+            if (sk_round_join != 0) { arc_pts(px, py, nix, niy, da); }
+            else { path_pt(px + nox, py + noy); }
+        }
+    }
+}
+
+/// strokes polyline sx[0..n) into the path buffer as one outline (two rings when closed)
+fn stroke_poly(sx: *float, n: int, closed: int, hw: float) {
+    if (n < 2) { return; }
+    path_new_contour(1);
+    stroke_side(sx, n, closed, hw, 1.0);
+    if (closed != 0) { path_new_contour(1); }
+    stroke_side(sx, n, closed, hw, 0.0 - 1.0);
+}
+
+var dash_arr: float[8];
+var dash_n: int;
+var dash_off: float;
+
+/// strokes the current path buffer with the current paint; width is in device pixels
+fn stroke_path(width: float) {
+    if (pn < 2 || pcn == 0) { return; }
+    let hw = width / 2.0;
+    // copy the source geometry: the stroke is written into the same buffer
+    let n = pn; let nc = pcn;
+    let src = alloc(n * 16 + 16) as *float;
+    memcpy(src as *u8, pp as *u8, n * 16);
+    let starts = alloc(nc * 8 + 8) as *int; let closeds = alloc(nc * 8 + 8) as *int;
+    for (c in 0..nc) { starts[c] = pcs[c]; closeds[c] = pcl[c]; }
+    path_reset();
+    for (c in 0..nc) {
+        let s = starts[c];
+        let e = c + 1 < nc ? starts[c + 1] : n;
+        let cnt = e - s;
+        if (cnt < 2) { continue; }
+        if (dash_n == 0) {
+            stroke_poly(src + s * 2, cnt, closeds[c], hw);
+        } else {
+            // walk the polyline cutting it into dashes
+            var total = 0.0;
+            for (dd in 0..dash_n) { total = total + dash_arr[dd]; }
+            if (total <= 0.0) { stroke_poly(src + s * 2, cnt, closeds[c], hw); continue; }
+            var di = 0; var on = true;
+            var left = dash_arr[0];
+            var off = dash_off;
+            while (off > 0.0) {
+                if (off >= left) { off = off - left; di = (di + 1) % dash_n; left = dash_arr[di]; on = !on; }
+                else { left = left - off; off = 0.0; }
+            }
+            var buf = alloc(8 * 2 * 256) as *float;
+            var bn = 0;
+            let segs = closeds[c] != 0 ? cnt : cnt - 1;
+            var px = src[s * 2]; var py = src[s * 2 + 1];
+            if (on) { buf[0] = px; buf[1] = py; bn = 1; }
+            for (i in 0..segs) {
+                let j = s + (i + 1) % cnt;
+                let qx = src[j * 2]; let qy = src[j * 2 + 1];
+                var dx = qx - px; var dy = qy - py;
+                var l = fsqrt(dx * dx + dy * dy);
+                while (l > left) {
+                    let t = left / l;
+                    let mx = px + dx * t; let my = py + dy * t;
+                    if (on) { if (bn < 255) { buf[bn * 2] = mx; buf[bn * 2 + 1] = my; bn++; } stroke_poly(buf, bn, 0, hw); bn = 0; }
+                    else { buf[0] = mx; buf[1] = my; bn = 1; }
+                    on = !on;
+                    px = mx; py = my;
+                    dx = qx - px; dy = qy - py; l = l - left;
+                    di = (di + 1) % dash_n; left = dash_arr[di];
+                    if (left <= 0.0001) { left = 0.0001; }
+                }
+                left = left - l;
+                px = qx; py = qy;
+                if (on && bn < 255) { buf[bn * 2] = px; buf[bn * 2 + 1] = py; bn++; }
+            }
+            if (on && bn >= 2) { stroke_poly(buf, bn, 0, hw); }
+            free(buf);
+        }
+    }
+    free(src); free(starts); free(closeds);
+    fill_path();
+}
+
+// ------------------------------------------------------------------ text
+
+var font_idx: int[3 * 128];         // offset of each ASCII glyph record, per face (-1 = none)
+var font_ok: int;
+
+fn font_table(face: int) -> *int {
+    if (face == 1) { return &font_semibold[0]; }
+    if (face == 2) { return &font_mono[0]; }
+    return &font_regular[0];
+}
+
+var font_cp_n: int[3];              // glyphs per face
+var font_cp_tab: int[3];            // per face: ascending code points (int array, heap)
+var font_off_tab: int[3];           // per face: offset of each glyph record
+
+fn font_init() {
+    if (font_ok != 0) { return; }
+    font_ok = 1;
+    for (f in 0..3) {
+        for (c in 0..128) { font_idx[f * 128 + c] = -1; }
+        let t = font_table(f);
+        let ng = t[2];
+        let cps = alloc(ng * 8 + 8) as *int;
+        let offs = alloc(ng * 8 + 8) as *int;
+        font_cp_n[f] = ng; font_cp_tab[f] = cps as int; font_off_tab[f] = offs as int;
+        var o = 3;
+        for (g in 0..ng) {
+            let cp = t[o];
+            cps[g] = cp; offs[g] = o;
+            if (cp < 128) { font_idx[f * 128 + cp] = o; }
+            o = o + 3;
+            let nc = t[o - 1];
+            for (c in 0..nc) { o = o + 1 + t[o] * 2; }
+        }
+    }
+}
+
+/// record offset of a code point in a face (-1 when missing): the table is sorted, so non-ASCII is a binary search
+fn font_find(face: int, cp: int) -> int {
+    if (cp >= 0 && cp < 128) { return font_idx[face * 128 + cp]; }
+    if (font_ok == 0) { font_init(); }
+    let cps = font_cp_tab[face] as *int;
+    var lo = 0; var hi = font_cp_n[face] - 1;
+    while (lo <= hi) {
+        let mid = (lo + hi) / 2;
+        let v = cps[mid];
+        if (v == cp) { return (font_off_tab[face] as *int)[mid]; }
+        if (v < cp) { lo = mid + 1; } else { hi = mid - 1; }
+    }
+    return -1;
+}
+
+/// next UTF-8 code point of s at byte i; returns its length in *len
+fn utf8_next(s: *u8, i: int, len: *int) -> int {
+    let c = s[i] as int;
+    if (c < 128) { *len = 1; return c; }
+    if (c >= 0xF0) { *len = 4; return ((c & 7) << 18) | (((s[i + 1] as int) & 63) << 12) | (((s[i + 2] as int) & 63) << 6) | ((s[i + 3] as int) & 63); }
+    if (c >= 0xE0) { *len = 3; return ((c & 15) << 12) | (((s[i + 1] as int) & 63) << 6) | ((s[i + 2] as int) & 63); }
+    if (c >= 0xC0) { *len = 2; return ((c & 31) << 6) | ((s[i + 1] as int) & 63); }
+    *len = 1; return 63;
+}
+
+fn glyph_adv(face: int, cp: int) -> int {
+    var o = font_find(face, cp);
+    if (o < 0) { o = font_find(face, 63); }
+    if (o < 0) { return 500; }
+    return font_table(face)[o + 1];
+}
+
+/// width in px of s (first n bytes) in a face at a size
+fn font_width(face: int, s: *u8, n: int, size: int) -> int {
+    font_init();
+    var w = 0; var i = 0;
+    while (i < n && s[i] != 0) {
+        var l = 1;
+        let cp = utf8_next(s, i, &l);
+        w = w + glyph_adv(face, cp);
+        i = i + l;
+    }
+    return (w * size + 500) / 1000;
+}
+
+/// draws a glyph outline: origin (px, py) in user space, size in user px
+fn glyph_path(face: int, cp: int, px: float, py: float, size: float) {
+    var o = font_find(face, cp);
+    if (o < 0) { o = font_find(face, 63); }
+    if (o < 0) { return; }
+    let t = font_table(face);
+    let sc = size / 1000.0;
+    let nc = t[o + 2];
+    var k = o + 3;
+    for (c in 0..nc) {
+        let np = t[k]; k++;
+        for (i in 0..np) {
+            let gx = px + float(t[k]) * sc;
+            let gy = py - float(t[k + 1]) * sc;
+            k = k + 2;
+            if (i == 0) { path_move(gx, gy); } else { path_line(gx, gy); }
+        }
+        path_close();
+    }
+}
+
+/// draws text with its baseline at y; anchor 0 = start, 1 = middle, 2 = end. Returns the width.
+fn text_draw(face: int, s: *u8, n: int, x: float, y: float, size: float, anchor: int, spacing: float, upper: int) -> float {
+    font_init();
+    var total = 0.0;
+    var i = 0;
+    while (i < n && s[i] != 0) {
+        var l = 1;
+        var cp = utf8_next(s, i, &l);
+        if (upper != 0 && cp >= 'a' && cp <= 'z') { cp = cp - 32; }
+        total = total + float(glyph_adv(face, cp)) * size / 1000.0 + spacing;
+        i = i + l;
+    }
+    var px = x;
+    if (anchor == 1) { px = x - total / 2.0; } else if (anchor == 2) { px = x - total; }
+    path_reset();
+    i = 0;
+    while (i < n && s[i] != 0) {
+        var l = 1;
+        var cp = utf8_next(s, i, &l);
+        if (upper != 0 && cp >= 'a' && cp <= 'z') { cp = cp - 32; }
+        glyph_path(face, cp, px, y, size);
+        px = px + float(glyph_adv(face, cp)) * size / 1000.0 + spacing;
+        i = i + l;
+    }
+    fill_path();
+    return total;
+}
+
+// ------------------------------------------------------------------ fast axis-aligned rounded rectangles
+// Coverage comes straight from the signed distance to the shape, so only the thin edge bands cost real work
+// and the interior is a plain store. Used for every <rect> that is not rotated.
+
+fn rr_sdf(px: int, py: int, cx: float, cy: float, hx: float, hy: float, r: float) -> float {
+    let qx = fabsf(float(px) + 0.5 - cx) - hx;
+    let qy = fabsf(float(py) + 0.5 - cy) - hy;
+    let mx = fmaxf(qx, 0.0); let my = fmaxf(qy, 0.0);
+    return fsqrt(mx * mx + my * my) + fminf(fmaxf(qx, qy), 0.0) - r;
+}
+
+fn rr_cov(d: float) -> float {
+    var c = 0.5 - d;
+    if (c < 0.0) { c = 0.0; }
+    if (c > 1.0) { c = 1.0; }
+    return c;
+}
+
+fn rrect_fill_fast(bx: float, by: float, bw: float, bh: float, r0: float) {
+    if (gpu_on != 0) { glr_rrect_fill(bx, by, bw, bh, r0); return; }
+    var r = r0;
+    if (r > bw / 2.0) { r = bw / 2.0; }
+    if (r > bh / 2.0) { r = bh / 2.0; }
+    if (r < 0.0) { r = 0.0; }
+    let cx = bx + bw / 2.0; let cy = by + bh / 2.0;
+    let hx = bw / 2.0 - r; let hy = bh / 2.0 - r;
+    let x0 = su_max(clip_x0, ffloor(bx)); let x1 = su_min(clip_x1, fceil(bx + bw));
+    let y0 = su_max(clip_y0, ffloor(by)); let y1 = su_min(clip_y1, fceil(by + bh));
+    if (x1 <= x0 || y1 <= y0) { return; }
+    let ix0 = su_max(x0, fceil(bx + r + 1.0)); let ix1 = su_min(x1, ffloor(bx + bw - r - 1.0));
+    let iy0 = fceil(by + r + 1.0); let iy1 = ffloor(by + bh - r - 1.0);
+    let opaque = pt_kind == PK_SOLID && pt_lighten == 0 && pt_alpha * g_alpha >= 0.996;
+    let ocol = (pt_color | 0xFF000000) as u32;
+    for (py in y0..y1) {
+        if (py >= iy0 && py < iy1 && ix1 > ix0) {
+            for (px in x0..ix0) { let c = rr_cov(rr_sdf(px, py, cx, cy, hx, hy, r)); if (c > 0.004) { px_blend(px, py, c); } }
+            if (opaque) { let row = py * gfx_w; for (px in ix0..ix1) { gfx_px[row + px] = ocol; } }
+            else { for (px in ix0..ix1) { px_blend(px, py, 1.0); } }
+            for (px in ix1..x1) { let c = rr_cov(rr_sdf(px, py, cx, cy, hx, hy, r)); if (c > 0.004) { px_blend(px, py, c); } }
+        } else {
+            for (px in x0..x1) { let c = rr_cov(rr_sdf(px, py, cx, cy, hx, hy, r)); if (c > 0.004) { px_blend(px, py, c); } }
+        }
+    }
+}
+
+fn rrect_stroke_fast(bx: float, by: float, bw: float, bh: float, r0: float, sw: float) {
+    if (gpu_on != 0) { glr_rrect_stroke(bx, by, bw, bh, r0, sw); return; }
+    var r = r0;
+    if (r > bw / 2.0) { r = bw / 2.0; }
+    if (r > bh / 2.0) { r = bh / 2.0; }
+    if (r < 0.0) { r = 0.0; }
+    let hw = sw / 2.0;
+    let cx = bx + bw / 2.0; let cy = by + bh / 2.0;
+    let hx = bw / 2.0 - r; let hy = bh / 2.0 - r;
+    let x0 = su_max(clip_x0, ffloor(bx - hw - 1.0)); let x1 = su_min(clip_x1, fceil(bx + bw + hw + 1.0));
+    let y0 = su_max(clip_y0, ffloor(by - hw - 1.0)); let y1 = su_min(clip_y1, fceil(by + bh + hw + 1.0));
+    if (x1 <= x0 || y1 <= y0) { return; }
+    let ylo = fceil(by + r + hw + 2.0); let yhi = ffloor(by + bh - r - hw - 2.0);
+    let lx1 = su_min(x1, fceil(bx + hw + 2.0));
+    let rx0 = su_max(x0, ffloor(bx + bw - hw - 2.0));
+    for (py in y0..y1) {
+        if (py >= ylo && py < yhi) {
+            for (px in x0..lx1) { let d = rr_sdf(px, py, cx, cy, hx, hy, r); var c = hw + 0.5 - fabsf(d); if (c > 1.0) { c = 1.0; } if (c > 0.004) { px_blend(px, py, c); } }
+            for (px in rx0..x1) { let d = rr_sdf(px, py, cx, cy, hx, hy, r); var c = hw + 0.5 - fabsf(d); if (c > 1.0) { c = 1.0; } if (c > 0.004) { px_blend(px, py, c); } }
+        } else {
+            for (px in x0..x1) { let d = rr_sdf(px, py, cx, cy, hx, hy, r); var c = hw + 0.5 - fabsf(d); if (c > 1.0) { c = 1.0; } if (c > 0.004) { px_blend(px, py, c); } }
+        }
+    }
+}
+
+
+// ------------------------------------------------------------------ translucent windows
+
+/// scales the pixels inside the rectangle [x0,x1) x [y0,y1) by the coverage of a rounded window shape of radius r
+/// (premultiplied ARGB: every channel scales with alpha). Only the four corner squares are touched; it is idempotent
+/// for regions that were redrawn first, so callers apply it after drawing into the same rectangle.
+fn gfx_round_mask(r: int, x0: int, y0: int, x1: int, y1: int) {
+    if (r <= 0) { return; }
+    let cr = float(r);
+    for (corner in 0..4) {
+        let cx0 = (corner & 1) != 0 ? gfx_w - r : 0;
+        let cy0 = (corner & 2) != 0 ? gfx_h - r : 0;
+        let ox = (corner & 1) != 0 ? float(cx0) : float(cx0 + r);      // the circle centre
+        let oy = (corner & 2) != 0 ? float(cy0) : float(cy0 + r);
+        let ax = su_max(cx0, x0); let bx = su_min(cx0 + r, x1);
+        let ay = su_max(cy0, y0); let by = su_min(cy0 + r, y1);
+        for (py in ay..by) {
+            for (px in ax..bx) {
+                let dx = float(px) + 0.5 - ((corner & 1) != 0 ? float(cx0) : float(cx0 + r));
+                let dy = float(py) + 0.5 - ((corner & 2) != 0 ? float(cy0) : float(cy0 + r));
+                let d = fsqrt(dx * dx + dy * dy) - cr;
+                var cov = 0.5 - d;
+                if (cov >= 1.0) { continue; }
+                if (cov < 0.0) { cov = 0.0; }
+                let k = int(cov * 256.0);
+                let v = gfx_px[py * gfx_w + px] as int;
+                let a = (((v >> 24) & 255) * k) >> 8;
+                let rr = (((v >> 16) & 255) * k) >> 8;
+                let gg = (((v >> 8) & 255) * k) >> 8;
+                let bb = ((v & 255) * k) >> 8;
+                gfx_px[py * gfx_w + px] = ((a << 24) | (rr << 16) | (gg << 8) | bb) as u32;
+            }
+        }
+    }
+}

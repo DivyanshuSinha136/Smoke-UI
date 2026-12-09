@@ -1,0 +1,95 @@
+// core/png.kc -- PNG writer (stored deflate blocks: big but dependency-free) and BMP writer for screenshots.
+
+var png_crc_t: int[256];
+var png_crc_ok: int;
+
+fn png_crc_init() {
+    if (png_crc_ok != 0) { return; }
+    png_crc_ok = 1;
+    for (n in 0..256) {
+        var c = n;
+        for (k in 0..8) { if ((c & 1) != 0) { c = 0xEDB88320 ^ (c >> 1); } else { c = c >> 1; } }
+        png_crc_t[n] = c;
+    }
+}
+
+fn png_crc(buf: *u8, n: int, start: int) -> int {
+    var c = start ^ 0xFFFFFFFF;
+    for (i in 0..n) { c = png_crc_t[(c ^ (buf[i] as int)) & 255] ^ (c >> 8); }
+    return (c ^ 0xFFFFFFFF) & 0xFFFFFFFF;
+}
+
+fn put32(s: *Sb, v: int) { sb_ch(s, (v >> 24) & 255); sb_ch(s, (v >> 16) & 255); sb_ch(s, (v >> 8) & 255); sb_ch(s, v & 255); }
+
+fn png_chunk(out: *Sb, type: *u8, data: *u8, n: int) {
+    put32(out, n);
+    sb_putn(out, type, 4);
+    sb_putn(out, data, n);
+    var crc = png_crc(type, 4, 0);
+    crc = png_crc(data, n, crc);
+    put32(out, crc);
+}
+
+/// encodes a framebuffer as a PNG into a new buffer (caller frees); *len = size. With alpha != 0 the pixels are
+/// premultiplied ARGB and the PNG is RGBA; otherwise it is plain RGB.
+fn png_encode_alpha(px: *u32, w: int, h: int, alpha: int, len: *int) -> *u8 {
+    png_crc_init();
+    let bpp = alpha != 0 ? 4 : 3;
+    let rowb = w * bpp + 1;
+    let raw = alloc(rowb * h + 8) as *u8;
+    for (y in 0..h) {
+        raw[y * rowb] = 0;
+        for (x in 0..w) {
+            let v = px[y * w + x] as int;
+            var r = (v >> 16) & 255; var g = (v >> 8) & 255; var b = v & 255;
+            if (alpha != 0) {
+                let a = (v >> 24) & 255;
+                if (a > 0 && a < 255) { r = su_min(255, r * 255 / a); g = su_min(255, g * 255 / a); b = su_min(255, b * 255 / a); }
+                raw[y * rowb + 1 + x * 4] = r as u8; raw[y * rowb + 2 + x * 4] = g as u8;
+                raw[y * rowb + 3 + x * 4] = b as u8; raw[y * rowb + 4 + x * 4] = a as u8;
+            } else {
+                raw[y * rowb + 1 + x * 3] = r as u8; raw[y * rowb + 2 + x * 3] = g as u8; raw[y * rowb + 3 + x * 3] = b as u8;
+            }
+        }
+    }
+    let rawn = rowb * h;
+    // zlib stream: header, stored blocks, adler32
+    let z = sb_new();
+    sb_ch(z, 0x78); sb_ch(z, 0x01);
+    var pos = 0;
+    var a = 1; var b = 0;
+    while (pos < rawn) {
+        var n = rawn - pos;
+        if (n > 65535) { n = 65535; }
+        sb_ch(z, pos + n >= rawn ? 1 : 0);
+        sb_ch(z, n & 255); sb_ch(z, (n >> 8) & 255);
+        sb_ch(z, (~n) & 255); sb_ch(z, ((~n) >> 8) & 255);
+        sb_putn(z, raw + pos, n);
+        for (i in 0..n) { a = (a + (raw[pos + i] as int)) % 65521; b = (b + a) % 65521; }
+        pos = pos + n;
+    }
+    put32(z, (b << 16) | a);
+    let out = sb_new();
+    sb_putn(out, "\x89PNG\r\n\x1a\n", 8);
+    var ihdr: u8[13];
+    ihdr[0] = (w >> 24) as u8; ihdr[1] = (w >> 16) as u8; ihdr[2] = (w >> 8) as u8; ihdr[3] = w as u8;
+    ihdr[4] = (h >> 24) as u8; ihdr[5] = (h >> 16) as u8; ihdr[6] = (h >> 8) as u8; ihdr[7] = h as u8;
+    ihdr[8] = 8; ihdr[9] = alpha != 0 ? 6 : 2; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+    png_chunk(out, "IHDR", &ihdr[0], 13);
+    png_chunk(out, "IDAT", z->p, z->len);
+    png_chunk(out, "IEND", "", 0);
+    let r = sb_take(out);
+    *len = out->len;
+    sb_free(out); sb_free(z); free(raw);
+    return r;
+}
+
+fn png_encode(px: *u32, w: int, h: int, len: *int) -> *u8 { return png_encode_alpha(px, w, h, 0, len); }
+
+fn gfx_save_png(path: *u8) -> bool {
+    var n = 0;
+    let d = png_encode_alpha(gfx_px, gfx_w, gfx_h, gfx_alpha, &n);
+    let ok = su_write_file(path, d, n);
+    free(d);
+    return ok;
+}

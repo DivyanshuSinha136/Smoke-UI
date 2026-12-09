@@ -1,0 +1,90 @@
+// examples/frameless.kc -- a frameless, translucent window with your own title bar and window controls.
+// Everything on the left card customizes the bar live. Drag the bar to move the window, double-click it to
+// maximize / restore, drag the edges to resize.
+import "smoke_ui.kc";
+
+var tb: int;
+var ctl_min: int; var ctl_max: int; var ctl_close: int;
+var style_sel: int; var center_sw: int; var flat_sw: int;
+var bg_slider: int; var rad_slider: int; var op_slider: int;
+var status: int;
+
+fn controls() -> int {
+    var m = 0;
+    if (ui_checked(ctl_min)) { m = m | WC_MIN; }
+    if (ui_checked(ctl_max)) { m = m | WC_MAX; }
+    if (ui_checked(ctl_close)) { m = m | WC_CLOSE; }
+    return m;
+}
+fn on_style(w: int) { ui_titlebar_style(tb, ui_selected(style_sel)); }
+fn on_controls(w: int) { ui_titlebar_controls(tb, controls()); }
+fn on_center(w: int) { ui_titlebar_center(tb, ui_checked(center_sw)); }
+fn on_flat(w: int) { ui_titlebar_transparent(tb, ui_checked(flat_sw)); }
+fn on_bg(w: int) { ui_background_opacity(ui_value(bg_slider)); }
+fn on_rad(w: int) { ui_window_radius(ui_value(rad_slider)); }
+fn on_op(w: int) { ui_window_opacity(ui_value(op_slider)); }
+fn on_green(w: int) { ui_titlebar_colors(tb, 0x2f6f4a, 0xc0392b, 0xdfffe8); }
+fn on_reset(w: int) { ui_titlebar_colors(tb, -1, -1, -1); }
+fn on_max(w: int) { ui_window_toggle_maximize(); }
+fn on_min(w: int) { ui_window_minimize(); }
+fn on_quit(w: int) { ui_window_close(); }
+
+fn main() -> int {
+    ui_init("Smoke UI frameless", 860, 560);
+    ui_frameless(true);                 // no OS title bar / border
+    ui_transparent(true);               // per-pixel transparency: rounded, translucent window
+    ui_window_radius(16);
+    ui_background_opacity(94);
+    tb = ui_titlebar("Frameless window");
+    ui_hstack(14); ui_grow(ui_last(), 1); ui_align(ui_last(), ALIGN_START);
+        ui_card(); ui_width(ui_last(), 330);
+            ui_overline("Title bar");
+            style_sel = ui_select("Square|Round|Circle|Mac|Minimal", 0); ui_on_change(style_sel, on_style);
+            ctl_min = ui_checkbox("Minimize", true); ui_on_change(ctl_min, on_controls);
+            ctl_max = ui_checkbox("Maximize / restore", true); ui_on_change(ctl_max, on_controls);
+            ctl_close = ui_checkbox("Close", true); ui_on_change(ctl_close, on_controls);
+            center_sw = ui_switch("Centered title", false); ui_on_change(center_sw, on_center);
+            flat_sw = ui_switch("Transparent bar", false); ui_on_change(flat_sw, on_flat);
+            ui_hstack(8);
+                let g = ui_button("Green"); ui_variant(g, B_SECONDARY); ui_on_click(g, on_green);
+                let r = ui_button("Reset colours"); ui_variant(r, B_GHOST); ui_on_click(r, on_reset);
+            ui_end();
+        ui_end();
+        ui_vstack(14); ui_grow(ui_last(), 1);
+            ui_card();
+                ui_overline("Window");
+                ui_caption("Background opacity (translucent areas show the desktop)");
+                bg_slider = ui_slider(20, 100, 94); ui_on_change(bg_slider, on_bg);
+                ui_caption("Corner radius");
+                rad_slider = ui_slider(0, 40, 16); ui_on_change(rad_slider, on_rad);
+                ui_caption("Whole-window opacity (needs a compositor)");
+                op_slider = ui_slider(30, 100, 100); ui_on_change(op_slider, on_op);
+            ui_end();
+            ui_card();
+                ui_overline("Actions");
+                ui_hstack(8);
+                    let a = ui_button_icon("Minimize", "minus"); ui_variant(a, B_SECONDARY); ui_on_click(a, on_min);
+                    let b = ui_button_icon("Maximize", "maximize"); ui_variant(b, B_SECONDARY); ui_on_click(b, on_max);
+                    let c = ui_button_icon("Quit", "power"); ui_variant(c, B_DANGER); ui_on_click(c, on_quit);
+                ui_end();
+                status = ui_caption("Drag the title bar to move; double-click to maximize; drag the edges to resize.");
+            ui_end();
+        ui_end();
+    ui_end();
+    ui_run();
+    if (su_getenv("SMOKE_UI_HEADLESS") != null) {
+        var dir = su_getenv("SMOKE_UI_SHOTS");
+        if (dir == null) { dir = "/tmp"; }
+        let sb = sb_new();
+        for (i in 0..5) {
+            ui_set_selected(style_sel, i); on_style(style_sel);
+            ui_set_clock(3000 + i * 1000);
+            sb_clear(sb); sb_put(sb, dir); sb_put(sb, "/frameless-style"); sb_int(sb, i); sb_put(sb, ".png");
+            ui_screenshot(sb->p);
+        }
+        ui_set_selected(style_sel, 0); on_style(style_sel);
+        ui_window_maximize(true); ui_set_clock(9000);
+        sb_clear(sb); sb_put(sb, dir); sb_put(sb, "/frameless-maximized.png"); ui_screenshot(sb->p);
+    }
+    return 0;
+}

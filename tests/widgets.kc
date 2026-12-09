@@ -1,0 +1,215 @@
+import "../smoke_ui.kc";
+import "check.kc";
+
+var clicks: int;
+var changes: int;
+var last_changed: int;
+var key_seen: int;
+var timer_hits: int;
+
+fn on_click(w: int) { clicks++; }
+fn on_change(w: int) { changes++; last_changed = w; }
+fn on_key(k: *u8, mods: int) { key_seen++; }
+fn on_timer(arg: int) { timer_hits = timer_hits + arg; }
+
+fn cx(id: int) -> int { return ui_widget(id)->x + ui_widget(id)->w / 2; }
+fn cy(id: int) -> int { return ui_widget(id)->y + ui_widget(id)->h / 2; }
+
+fn main() -> int {
+    ui_init("widgets", 640, 560);
+    let btn = ui_button("Go"); ui_on_click(btn, on_click);
+    let chk = ui_checkbox("Check", false); ui_on_change(chk, on_change);
+    let sw = ui_switch("Switch", true); ui_on_change(sw, on_change);
+    let r1 = ui_radio("One", 1, true); let r2 = ui_radio("Two", 1, false); let r3 = ui_radio("Three", 1, false);
+    ui_on_change(r2, on_change);
+    let sl = ui_slider(0, 100, 10); ui_on_change(sl, on_change);
+    let tabs = ui_tabs("Alpha|Beta|Gamma", 0); ui_on_change(tabs, on_change);
+    let sel = ui_select("Red|Green|Blue", 0); ui_on_change(sel, on_change);
+    let inp = ui_input("name"); ui_on_change(inp, on_change);
+    let pw = ui_password("secret");
+    let acc = ui_accordion("More", false); let inner = ui_label("inside"); ui_end();
+    let off = ui_button("Disabled"); ui_on_click(off, on_click); ui_enable(off, false);
+    let modal = ui_modal("Sure?"); ui_button("OK"); ui_end();
+    ui_on_change(modal, on_change);
+    su_layout(); su_build_order();
+
+    // buttons
+    ui_click(btn);
+    check_eq(clicks, 1, "button click fires on_click");
+    check_eq(g_focus, btn, "clicking a button focuses it");
+    ui_click(off);
+    check_eq(clicks, 1, "disabled button ignores clicks");
+
+    // checkbox / switch / radio
+    ui_click(chk);
+    check(ui_checked(chk), "checkbox toggles on"); check_eq(last_changed, chk, "on_change reports the widget");
+    ui_click(chk); check(!ui_checked(chk), "checkbox toggles off");
+    ui_click(sw); check(!ui_checked(sw), "switch toggles");
+    ui_click(r2);
+    check(ui_checked(r2) && !ui_checked(r1) && !ui_checked(r3), "radio group is exclusive");
+    ui_set_checked(r3, true);
+    check(ui_checked(r3) && !ui_checked(r2), "ui_set_checked keeps the group exclusive");
+
+    // slider: click maps x to a value, drag follows
+    let sw0 = ui_widget(sl);
+    ev_move(sw0->x + 10, cy(sl)); ev_down(sw0->x + 10, cy(sl));
+    check_eq(ui_value(sl), 0, "slider at the left end");
+    ev_move(sw0->x + sw0->w - 10, cy(sl));
+    check_eq(ui_value(sl), 100, "dragging to the right end");
+    ev_move(sw0->x + sw0->w / 2, cy(sl));
+    check(su_abs(ui_value(sl) - 50) <= 2, "dragging to the middle");
+    ev_up(sw0->x + sw0->w / 2, cy(sl));
+    check_eq(g_drag, 0, "drag ends on release");
+    g_focus = sl; ui_press("Home"); check_eq(ui_value(sl), 0, "keyboard: Home");
+    ui_press("Right"); check_eq(ui_value(sl), 5, "keyboard: Right steps by 5%");
+
+    // tabs: click the second tab
+    let tw = ui_widget(tabs);
+    let first_w = text_width("Alpha", 14, true) + 28;
+    ev_move(tw->x + first_w + 10, cy(tabs)); ev_down(tw->x + first_w + 10, cy(tabs)); ev_up(tw->x + first_w + 10, cy(tabs));
+    check_eq(ui_selected(tabs), 1, "tab click selects");
+    g_focus = tabs; ui_press("Right"); check_eq(ui_selected(tabs), 2, "keyboard: Right");
+    ui_press("Right"); check_eq(ui_selected(tabs), 2, "keyboard: stops at the last tab");
+
+    // select: open, choose an option
+    ui_click(sel);
+    check((ui_widget(sel)->flags & F_OPEN) != 0, "select opens");
+    var py = 0; var ph = 0; su_popup_geom(sel, &py, &ph);
+    let row = ui_widget(sel);
+    ev_move(row->x + 20, py + 4 + 36 * 2 + 10); ev_down(row->x + 20, py + 4 + 36 * 2 + 10); ev_up(row->x + 20, py + 4 + 36 * 2 + 10);
+    check_eq(ui_selected(sel), 2, "select option chosen");
+    check((ui_widget(sel)->flags & F_OPEN) == 0, "select closes after choosing");
+    ui_click(sel); ui_click_at(2, 2);
+    check((ui_widget(sel)->flags & F_OPEN) == 0, "clicking elsewhere closes the select");
+
+    // text input
+    ui_click(inp);
+    ui_type("Hello"); check_str(ui_text(inp), "Hello", "typing");
+    ui_press("Backspace"); check_str(ui_text(inp), "Hell", "backspace");
+    ui_press("Left"); ui_press("Left"); ui_type("X"); check_str(ui_text(inp), "HeXll", "insert at the caret");
+    ui_press("Home"); ui_press("Delete"); check_str(ui_text(inp), "eXll", "delete");
+    ui_press("End"); ui_type("\xC3\xA9"); check_str(ui_text(inp), "eXll\xC3\xA9", "utf-8 text");
+    ui_press("Backspace"); check_str(ui_text(inp), "eXll", "backspace removes a whole code point");
+    check(changes > 3, "on_change fires for every edit");
+    ui_set_text(inp, "reset"); check_str(ui_text(inp), "reset", "ui_set_text");
+    // password: the field stores the real text
+    ui_click(pw); ui_type("abc"); check_str(ui_text(pw), "abc", "password stores the text");
+
+    // accordion
+    ui_click(acc);
+    check((ui_widget(acc)->flags & F_OPEN) != 0, "accordion opens");
+    su_layout();
+    check(ui_widget(inner)->h > 0, "accordion content is laid out");
+
+    // focus order with Tab
+    g_focus = btn; ui_press("Tab");
+    check(g_focus != btn && g_focus != 0, "Tab moves focus");
+    let f1 = g_focus;
+    ev_key("Tab", "", 1);
+    check_eq(g_focus, btn, "Shift+Tab moves back");
+
+    // keyboard activation
+    g_focus = btn; let before = clicks; ui_press("Enter"); check_eq(clicks, before + 1, "Enter activates a focused button");
+    ui_press("Space"); check_eq(clicks, before + 2, "Space activates a focused button");
+    g_focus = chk; ui_press("Space"); check(ui_checked(chk), "Space toggles a checkbox");
+
+    // modal: shown, closed by Escape; the callback fires
+    ui_show(modal); su_layout(); su_build_order();
+    let m0 = changes;
+    ui_press("Escape");
+    check(!ui_is_visible(modal), "Escape closes a modal"); check_eq(changes, m0 + 1, "modal close calls on_change");
+    ui_show(modal); su_layout(); su_build_order();
+    ui_click_at(3, 3);
+    check(!ui_is_visible(modal), "clicking the backdrop dismisses");
+    ui_show(modal); ui_set_flag(modal, F_NOCLOSE, true); su_layout(); su_build_order();
+    ui_click_at(3, 3);
+    check(ui_is_visible(modal), "F_NOCLOSE keeps the modal open");
+    ui_hide(modal);
+
+    // global key handler
+    ui_on_key(on_key); ui_type("q"); check(key_seen > 0, "global key handler");
+
+    // timers
+    ui_after(1, on_timer, 5);
+    su_sleep_ms(8); su_run_timers();
+    check_eq(timer_hits, 5, "ui_after fires once");
+    su_sleep_ms(8); su_run_timers();
+    check_eq(timer_hits, 5, "and only once");
+    let t = ui_timer(1, on_timer, 1);
+    su_sleep_ms(6); su_run_timers(); su_sleep_ms(6); su_run_timers();
+    check(timer_hits >= 7, "repeating timer repeats");
+    ui_timer_stop(t); let th0 = timer_hits; su_sleep_ms(6); su_run_timers();
+    check_eq(timer_hits, th0, "ui_timer_stop");
+
+    // toasts expire
+    let toast = ui_toast("hi", TONE_OK, 1);
+    check_eq(ui_widget(toast)->alive, 1, "toast created");
+    su_sleep_ms(6); su_run_timers();
+    check_eq(ui_widget(toast)->alive, 0, "toast expired and was removed");
+
+    // hover
+    ev_move(cx(btn), cy(btn)); check_eq(g_hover, btn, "hover tracks the pointer");
+    ev_move(1, 1); check_eq(g_hover, 0, "hover clears");
+
+    // transitions: hover shading, toggles, values and the tab indicator ease; damage stays local
+    ui_init("tween", 640, 400);
+    let tb = ui_button("hover me"); let ts = ui_switch("sw", false); let tp = ui_progress(0); let tt = ui_tabs("One|Two|Three", 0);
+    su_layout(); su_build_order(); su_tween_step(1000, true); dm_on = 0; g_full_req = 0;
+    ev_move(cx(tb), cy(tb));
+    su_tween_step(16, false);
+    check(ui_widget(tb)->hov > 0 && ui_widget(tb)->hov < 1000, "hover shading eases in");
+    check(sc_light[tb] > 0, "the engine is told the brightness");
+    check(dm_on != 0 && dm_x0 <= ui_widget(tb)->x && dm_x1 >= ui_widget(tb)->x + ui_widget(tb)->w && dm_y1 < 200, "hover damage is the button's rectangle, not the window");
+    check_eq(g_full_req, 0, "hover does not request a full redraw");
+    for (i in 0..40) { su_tween_step(16, false); }
+    check_eq(ui_widget(tb)->hov, 1000, "hover settles");
+    ev_move(1, 1);
+    for (i in 0..40) { su_tween_step(16, false); }
+    check_eq(ui_widget(tb)->hov, 0, "and eases out");
+    ui_set_checked(ts, true);
+    su_tween_step(16, false);
+    check(ui_widget(ts)->tgl > 0 && ui_widget(ts)->tgl < 1000, "switch knob eases");
+    for (i in 0..40) { su_tween_step(16, false); }
+    check_eq(ui_widget(ts)->tgl, 1000, "switch settles on");
+    ui_set_value(tp, 80);
+    su_tween_step(16, false);
+    check(ui_widget(tp)->dval > 0 && ui_widget(tp)->dval < 800, "progress eases toward its value");
+    for (i in 0..80) { su_tween_step(16, false); }
+    check_eq(ui_widget(tp)->dval, 800, "progress settles");
+    let ix0 = ui_widget(tt)->ind_x;
+    ui_set_selected(tt, 2);
+    su_tween_step(16, false);
+    check(ui_widget(tt)->ind_x > ix0, "tab indicator slides");
+    su_tween_step(1000, true);
+    var tx1 = 0; var tw1 = 0; su_tab_target(ui_widget(tt), &tx1, &tw1);
+    check_eq(ui_widget(tt)->ind_x, tx1, "tab indicator lands on the tab");
+    // an eased frame draws: the switch is mid-way between off and on colours
+    ui_set_checked(ts, false); su_tween_step(30, false); g_need_build = 1; ui_set_clock(5000);
+    var settled = ui_widget(ts)->tgl;
+    check(settled > 0 && settled < 1000, "mid-transition value");
+    // damage rectangles union
+    dm_on = 0; dmg_rect(10, 10, 20, 20); dmg_rect(50, 5, 10, 10);
+    check(dm_x0 == 10 && dm_y0 == 5 && dm_x1 == 60 && dm_y1 == 30, "damage rectangles union");
+    // partial redraw keeps pixels outside the clip untouched
+    ui_init("clip", 300, 200);
+    ui_label("static text");
+    ui_render_frame();
+    let before = px(30, 30);
+    gfx_px[150 * gfx_w + 150] = 0x123456;
+    scene_draw_clip(0, 0, 100, 100);
+    check_eq(px(150, 150), 0x123456, "pixels outside the clip rectangle are not touched");
+    check_eq(px(30, 30), before, "inside the clip the scene is redrawn identically");
+
+    // theme switching changes what is drawn
+    ui_theme(THEME_SMOKE); ui_set_clock(5000); ui_render_frame(); let dark = px(2, g_h - 2);
+    ui_theme(THEME_ASH); ui_render_frame(); let light = px(2, g_h - 2);
+    check(light > dark, "ash theme is lighter than smoke");
+    ui_theme(THEME_SMOKE);
+
+    // export contains the widgets as SVG
+    check(ui_export_svg("/tmp/smoke_ui_test.svg"), "svg export");
+    var n = 0; let svg = su_read_file("/tmp/smoke_ui_test.svg", &n);
+    check(svg != null && n > 1000 && su_starts(svg, "<svg"), "exported svg looks like svg");
+    if (t_fail == 0) { printf("widgets: %d checks passed\n", t_n); }
+    return t_done();
+}

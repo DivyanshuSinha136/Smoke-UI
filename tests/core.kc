@@ -1,0 +1,72 @@
+import "../smoke_ui.kc";
+import "check.kc";
+
+fn main() -> int {
+    // string builder
+    let s = sb_new();
+    sb_put(s, "a"); sb_int(s, 42); sb_ch(s, ' '); sb_int(s, -7); sb_ch(s, ' '); sb_int(s, 0);
+    check_str(s->p, "a42 -7 0", "sb_int");
+    sb_clear(s); sb_dec(s, 1250, 1000, 3); sb_ch(s, ','); sb_dec(s, 3, 1000, 3); sb_ch(s, ','); sb_dec(s, 5000, 1000, 3); sb_ch(s, ','); sb_dec(s, -1500, 1000, 3);
+    check_str(s->p, "1.25,0.003,5,-1.5", "sb_dec");
+    sb_clear(s); sb_secs(s, 350); check_str(s->p, "0.35s", "sb_secs");
+    sb_clear(s); sb_esc(s, "<a href=\"x\">&'"); check_str(s->p, "&lt;a href=&quot;x&quot;&gt;&amp;&#39;", "sb_esc");
+    sb_clear(s); sb_color(s, 0xe8a15a); check_str(s->p, "#e8a15a", "sb_color");
+    // growth
+    sb_clear(s);
+    for (i in 0..5000) { sb_put(s, "0123456789"); }
+    check_eq(s->len, 50000, "sb grows");
+    check_eq(strlen(s->p), 50000, "sb stays terminated");
+    check_eq(su_hash("abc", 3), -1792535898324117685, "fnv-1a");
+    check(su_str_eq("x", "x") && !su_str_eq("x", "y") && su_starts("hello", "he") && !su_starts("he", "hello"), "string helpers");
+    check_eq(su_find("hello", 'l'), 2, "su_find");
+    check_eq(su_atoi("-123"), -123, "su_atoi");
+    check_eq(su_clamp(15, 0, 10), 10, "clamp");
+
+    // colours
+    check_eq(col_parse("#e8a15a"), 0xe8a15a, "parse #rrggbb");
+    check_eq(col_parse("fa0"), 0xffaa00, "parse rgb shorthand");
+    check_eq(col_parse("zzzzzz"), -1, "parse bad");
+    check_eq(col_mix(0x000000, 0xffffff, 500), 0x7f7f7f, "mix");
+    check_eq(col_on(0xffffff), 0x14110f, "on-light");
+    check_eq(col_on(0x101010), 0xffffff, "on-dark");
+
+    // text metrics come from the embedded glyph advances
+    font_init();
+    check(text_width("Hello", 14, false) > 25 && text_width("Hello", 14, false) < 45, "text width plausible");
+    check(text_width("Hello", 14, true) >= text_width("Hello", 14, false), "bold is not narrower");
+    check_eq(text_width("", 14, false), 0, "empty text");
+    check(text_width("W", 20, false) > text_width("i", 20, false) * 2, "W is wider than i");
+    check(text_width_mono("iiii", 13) == text_width_mono("WWWW", 13), "mono is monospaced");
+    var st: int[16]; var ln: int[16];
+    let t = "The quick brown fox jumps over the lazy dog and keeps on running far away";
+    let n = text_wrap(t, 14, false, 200, &st[0], &ln[0], 16);
+    check(n >= 3 && n <= 5, "wraps to a few lines");
+    var ok = true;
+    for (i in 0..n) { if (text_width_n(t + st[i], ln[i], 14, false) > 200) { ok = false; } }
+    check(ok, "no wrapped line is wider than the limit");
+    let n2 = text_wrap("a\nb\nc", 14, false, 0, &st[0], &ln[0], 16);
+    check_eq(n2, 3, "explicit newlines");
+    check_eq(text_hit("Hello", 14, false, 0), 0, "hit at 0");
+    check_eq(text_hit("Hello", 14, false, 10000), 5, "hit past the end");
+    let fit = text_fit("Hello world", 14, false, 30);
+    check(fit > 0 && fit < 11, "text_fit");
+    // utf-8: one code point counts once
+    check_eq(text_width_n("\xC3\xA9", 2, 20, false) > 0 ? 1 : 0, 1, "utf8 width");
+
+    // icons
+    check(ICON_COUNT > 100, "icon count");
+    var all = true;
+    for (i in 0..ICON_COUNT) { if (!icon_exists(icon_name(i))) { all = false; } }
+    check(all, "every named icon resolves");
+    check(!icon_exists("no-such-icon"), "unknown icon");
+    sb_clear(s); icon_markup(s, "heart"); check(su_starts(s->p, "<path d=\""), "icon markup");
+
+    // themes
+    for (i in 0..THEME_COUNT) { theme_set(i); check(th.bg != th.tx && th.ac != th.bg, "theme tokens differ"); }
+    theme_set(THEME_ASH); check_eq(th.dark, 0, "ash is light");
+    theme_set(THEME_SMOKE); check_eq(th.dark, 1, "smoke is dark");
+    sb_clear(s); theme_vars(s); check(su_starts(s->p, ":root{--bg:#"), "theme vars");
+    sb_free(s);
+    if (t_fail == 0) { printf("core: %d checks passed\n", t_n); }
+    return t_done();
+}

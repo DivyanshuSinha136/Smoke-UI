@@ -1,0 +1,207 @@
+// app/window.kc -- window state and chrome: frameless / translucent windows, the custom title bar with
+// minimize / maximize-restore / close controls, edge resizing, drag-to-move.
+//
+//   ui_frameless(true);                 // no OS title bar or border
+//   ui_transparent(true);               // per-pixel transparency (translucent / rounded windows)
+//   ui_window_radius(14);               // rounded window corners
+//   ui_titlebar("My app");              // your own title bar; widgets created afterwards go into the body below it
+//
+// The same calls work headless (the state is kept, nothing is shown).
+
+const WC_MIN = 1;
+const WC_MAX = 2;
+const WC_CLOSE = 4;
+const WC_ALL = 7;
+
+const WS_SQUARE = 0;       // flush Windows-style buttons: the full height of the bar, hover fills the button
+const WS_ROUND = 1;        // rounded-square buttons
+const WS_CIRCLE = 2;       // circular buttons
+const WS_MAC = 3;          // traffic-light dots on the left (glyphs appear on hover)
+const WS_MINIMAL = 4;      // glyphs only, they change colour on hover
+
+const CUR_ARROW = 0;
+const CUR_HAND = 1;
+const CUR_IBEAM = 2;
+const CUR_EDGE = 10;       // CUR_EDGE + edge: 0 NW, 1 N, 2 NE, 3 E, 4 SE, 5 S, 6 SW, 7 W
+
+var g_frameless: int;
+var g_transparent: int;        // per-pixel alpha framebuffer
+var g_win_radius: int;         // corner radius of a frameless / translucent window
+var g_win_opacity: int = 100;  // whole-window opacity in percent (compositor permitting)
+var g_bg_opacity: int = 100;   // opacity of the window background in percent (needs ui_transparent)
+var g_maximized: int;
+var g_minimized: int;
+var g_root_x: int; var g_root_y: int;      // pointer position on the screen (set by the backend)
+var g_win_open: int;                       // a native window exists
+var g_body: int;                           // the content container below the title bar
+var g_cursor: int = -1;
+var g_tb_press: int;                       // a press on the title bar that may become a drag
+var g_tb_px: int; var g_tb_py: int;
+var g_tb_last_up: int;
+
+fn ui_frameless(on: bool) { g_frameless = on ? 1 : 0; }
+fn ui_transparent(on: bool) { g_transparent = on ? 1 : 0; gfx_alpha = g_transparent; su_dirty(); }
+fn ui_window_radius(px: int) { g_win_radius = su_clamp(px, 0, 60); su_dirty(); be_apply_shape(); }
+fn ui_window_opacity(percent: int) { g_win_opacity = su_clamp(percent, 10, 100); be_set_opacity(g_win_opacity); }
+fn ui_background_opacity(percent: int) { g_bg_opacity = su_clamp(percent, 0, 100); su_dirty(); }
+fn ui_window_is_maximized() -> bool { return g_maximized != 0; }
+fn ui_window_is_frameless() -> bool { return g_frameless != 0; }
+
+/// the corner radius in effect (square when maximized)
+fn su_win_radius() -> int { return (g_maximized != 0 || (g_frameless == 0 && g_transparent == 0)) ? 0 : g_win_radius; }
+
+fn ui_window_close() { g_quit = 1; }
+
+fn ui_window_minimize() {
+    if (g_win_open != 0) { be_minimize(); } else { g_minimized = 1; }
+}
+
+fn ui_window_maximize(on: bool) {
+    if (g_win_open != 0) { be_set_maximized(on); } else { g_maximized = on ? 1 : 0; }
+    su_dirty();
+}
+
+fn ui_window_toggle_maximize() { ui_window_maximize(g_maximized == 0); }
+
+/// hands the pointer to the window system to move the window (call from a mouse-down)
+fn ui_window_start_move() { if (g_win_open != 0) { be_begin_move(); } }
+/// edge: 0 NW, 1 N, 2 NE, 3 E, 4 SE, 5 S, 6 SW, 7 W
+fn ui_window_start_resize(edge: int) { if (g_win_open != 0) { be_begin_resize(edge); } }
+
+fn su_set_cursor(kind: int) {
+    if (kind == g_cursor) { return; }
+    g_cursor = kind;
+    if (g_win_open != 0) { be_set_cursor(kind); }
+}
+
+/// which resize edge the point is on (frameless, not maximized), -1 for none
+fn su_edge_at(x: int, y: int) -> int {
+    if (g_frameless == 0 || g_maximized != 0 || g_win_open == 0) { return -1; }
+    let b = 6; let c = 14;
+    let l = x < b; let r = x >= g_w - b; let t = y < b; let bt = y >= g_h - b;
+    if ((x < c && y < b) || (x < b && y < c)) { return 0; }
+    if ((x >= g_w - c && y < b) || (x >= g_w - b && y < c)) { return 2; }
+    if ((x >= g_w - c && y >= g_h - b) || (x >= g_w - b && y >= g_h - c)) { return 4; }
+    if ((x < c && y >= g_h - b) || (x < b && y >= g_h - c)) { return 6; }
+    if (t) { return 1; } if (bt) { return 5; } if (l) { return 7; } if (r) { return 3; }
+    return -1;
+}
+
+// ------------------------------------------------------------------ title bar
+
+fn su_winctl_default_size(style: int, bar_h: int) -> int {
+    if (style == WS_ROUND) { return 30; }
+    if (style == WS_CIRCLE) { return 26; }
+    if (style == WS_MAC) { return 14; }
+    if (style == WS_MINIMAL) { return 34; }
+    return 46;
+}
+
+fn su_make_winctl(tb: *W, type: int) {
+    let id = su_leaf(K_WINCTL);
+    let c = &wp[id];
+    c->value = type;
+    c->variant = tb->variant;
+    c->color = tb->color;            // hover colour (-1 = theme)
+    c->sel = tb->vmin;               // close-button hover colour (-1 = danger)
+    c->caret = tb->caret;            // glyph colour (-1 = theme)
+    c->radius = tb->radius;
+    let size = tb->fsize > 0 ? tb->fsize : su_winctl_default_size(tb->variant, tb->fh);
+    if (tb->variant == WS_SQUARE) { c->fw = tb->fsize > 0 ? tb->fsize : 46; c->fh = tb->fh; }
+    else { c->fw = size; c->fh = size; }
+    c->enter = EN_NONE;
+    if (type == WC_CLOSE) { c->on_click = tb->on_change; if (tb->group != 0) { c->flags = c->flags | F_NOCLOSE; } }
+}
+
+fn su_titlebar_build(id: int) {
+    let tb = &wp[id];
+    ui_clear(id);
+    su_push(id);
+    let mac = tb->variant == WS_MAC;
+    if (!mac && tb->icon != null && tb->icon[0] != 0) {
+        let ic = ui_icon(tb->icon, 18); ui_tone(ic, TONE_ACCENT); wp[ic].enter = EN_NONE;
+    }
+    if (mac) {
+        ui_hstack(8); wp[ui_last()].enter = EN_NONE;
+        if ((tb->value & WC_CLOSE) != 0) { su_make_winctl(tb, WC_CLOSE); }
+        if ((tb->value & WC_MIN) != 0) { su_make_winctl(tb, WC_MIN); }
+        if ((tb->value & WC_MAX) != 0) { su_make_winctl(tb, WC_MAX); }
+        ui_end();
+        ui_spacer();
+        let t = ui_label(tb->text != null ? tb->text : ""); ui_variant(t, V_BODY); ui_bold(t); ui_tone(t, TONE_MUTED); wp[t].enter = EN_NONE;
+        ui_spacer();
+        ui_size(ui_spacer(), 62, 1); wp[ui_last()].grow = 0;
+    } else {
+        let t = ui_label(tb->text != null ? tb->text : ""); ui_bold(t); ui_font_size(t, 13); wp[t].enter = EN_NONE;
+        if (tb->justify == JUST_CENTER) { wp[t].grow = 1; }
+        else { ui_spacer(); }
+        ui_hstack(tb->variant == WS_SQUARE ? 0 : 6); wp[ui_last()].enter = EN_NONE;
+        if ((tb->value & WC_MIN) != 0) { su_make_winctl(tb, WC_MIN); }
+        if ((tb->value & WC_MAX) != 0) { su_make_winctl(tb, WC_MAX); }
+        if ((tb->value & WC_CLOSE) != 0) { su_make_winctl(tb, WC_CLOSE); }
+        ui_end();
+    }
+    ui_end();
+    g_dirty_layout = 1;
+}
+
+/// A title bar across the top of the window with minimize / maximize-restore / close controls. It also moves the window when
+/// dragged and toggles maximize on a double click. Widgets you create after this call go into the body below it.
+fn ui_titlebar(title: *u8) -> int {
+    if (w_cur == w_root) {
+        let r = &wp[w_root];
+        r->pt = 0; r->pr = 0; r->pb = 0; r->pl = 0; r->gap = 0;
+    }
+    let id = su_leaf(K_TITLEBAR);
+    let tb = &wp[id];
+    tb->text = su_str_dup(title);
+    tb->icon = su_str_dup("smoke");
+    tb->value = WC_ALL;
+    tb->variant = WS_SQUARE;
+    tb->color = -1; tb->vmin = -1; tb->caret = -1; tb->radius = -1;
+    tb->fh = 40;
+    tb->pl = 14; tb->pr = 0; tb->gap = 10;
+    tb->enter = EN_NONE;
+    su_titlebar_build(id);
+    let body = ui_vstack(12);
+    wp[body].pt = 20; wp[body].pr = 20; wp[body].pb = 20; wp[body].pl = 20;
+    wp[body].grow = 1;
+    g_body = body;
+    return id;
+}
+
+/// the content container created by ui_titlebar (0 when there is no title bar)
+fn ui_body() -> int { return g_body; }
+
+fn ui_titlebar_title(tb: int, title: *u8) { wp[tb].text = su_set_str(wp[tb].text, title); su_titlebar_build(tb); }
+/// icon name, or null for none
+fn ui_titlebar_icon(tb: int, name: *u8) { if (wp[tb].icon != null) { free(wp[tb].icon); } wp[tb].icon = su_str_dup(name); su_titlebar_build(tb); }
+/// which controls to show: WC_MIN | WC_MAX | WC_CLOSE (WC_ALL)
+fn ui_titlebar_controls(tb: int, mask: int) { wp[tb].value = mask & WC_ALL; su_titlebar_build(tb); }
+/// WS_SQUARE | WS_ROUND | WS_CIRCLE | WS_MAC | WS_MINIMAL
+fn ui_titlebar_style(tb: int, style: int) { wp[tb].variant = style; su_titlebar_build(tb); }
+/// hover fill of minimize / maximize, hover fill of close, glyph colour (0xRRGGBB, -1 = theme default for each)
+fn ui_titlebar_colors(tb: int, hover: int, close_hover: int, glyph: int) {
+    wp[tb].color = hover; wp[tb].vmin = close_hover; wp[tb].caret = glyph; su_titlebar_build(tb);
+}
+/// button size in px (0 = automatic) and corner radius of the hover shape (-1 = automatic)
+fn ui_titlebar_buttons(tb: int, size: int, radius: int) { wp[tb].fsize = size; wp[tb].radius = radius; su_titlebar_build(tb); }
+/// run `f(close_button)` when the close control is pressed; with override_default the window is NOT closed
+/// automatically (ask "save changes?" first, then call ui_window_close() yourself)
+fn ui_titlebar_on_close(tb: int, f: fn(int), override_default: bool) {
+    wp[tb].on_change = f; wp[tb].group = override_default ? 1 : 0; su_titlebar_build(tb);
+}
+/// height of the bar in px
+fn ui_titlebar_height(tb: int, h: int) { wp[tb].fh = h; su_titlebar_build(tb); }
+/// centre the title instead of left-aligning it
+fn ui_titlebar_center(tb: int, on: bool) { wp[tb].justify = on ? JUST_CENTER : JUST_START; su_titlebar_build(tb); }
+/// no background fill or divider: the bar is just its widgets over the window background
+fn ui_titlebar_transparent(tb: int, on: bool) { ui_set_flag(tb, F_FLAT, on); }
+
+/// runs the action of a window control; the on_click callback (if any) runs first and can mark the control with
+/// F_NOCLOSE to suppress the default action (e.g. to ask "save changes?" before closing)
+fn su_winctl_default(type: int) {
+    if (type == WC_MIN) { ui_window_minimize(); }
+    else if (type == WC_MAX) { ui_window_toggle_maximize(); }
+    else if (type == WC_CLOSE) { ui_window_close(); }
+}

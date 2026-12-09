@@ -1,0 +1,27 @@
+// gpu/wgl.kc -- Windows: the OpenGL context the Win32 backend already created (app/win32.kc, wn_gl_init) is reused for the GPU
+// renderer.  Functions OpenGL 1.1 exports from opengl32.dll are taken from there, everything newer through wglGetProcAddress.
+// NOTE: compile-checked only (--target=windows); never run on real Windows.  If anything is missing the renderer reports it and
+// the CPU rasterizer (with the GL texture / GDI presenter of win32.kc) takes over.
+
+#ifdef __WINDOWS__
+extern fn wglGetProcAddress(name: *u8) -> int from "opengl32.dll";
+extern fn LoadLibraryA(name: *u8) -> int from "kernel32.dll";
+
+var wgl_lib: int;
+
+fn wgl_getproc(name: *u8) -> int {
+    let p = wglGetProcAddress(name);
+    if (p != 0 && p != 1 && p != 2 && p != 3 && p != -1) { return p; }
+    if (wgl_lib == 0) { wgl_lib = LoadLibraryA("opengl32.dll"); }
+    return GetProcAddress(wgl_lib, name);
+}
+
+fn be_gl_open(w: int, h: int) -> bool {
+    if (wn_rc == 0) { glr_err = "no OpenGL context (no hardware driver)"; return false; }
+    if (!gl_load(wgl_getproc)) { glr_err = "OpenGL 3.x entry points missing"; return false; }
+    return true;
+}
+fn be_gl_is_es() -> int { return 0; }
+fn be_gl_swap() -> bool { return SwapBuffers(wn_dc) != 0; }
+fn be_gl_close() { }
+#endif

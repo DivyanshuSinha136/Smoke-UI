@@ -1,0 +1,201 @@
+// core/sb.kc -- Smoke UI string builder, number formatting, XML escaping, hashing.
+// Everything Smoke UI emits (SVG, CSS, patches) goes through a Sb.
+
+struct Sb { p: *u8, len: int, cap: int }
+
+fn sb_new() -> *Sb {
+    let s = alloc(sizeof(Sb)) as *Sb;
+    s->cap = 256;
+    s->p = alloc(s->cap) as *u8;
+    s->len = 0;
+    return s;
+}
+
+fn sb_free(s: *Sb) {
+    free(s->p);
+    free(s);
+}
+
+fn sb_reserve(s: *Sb, extra: int) {
+    if (s->len + extra + 1 > s->cap) {
+        var nc = s->cap * 2;
+        while (nc < s->len + extra + 1) { nc = nc * 2; }
+        let np = alloc(nc) as *u8;
+        memcpy(np, s->p, s->len);
+        free(s->p);
+        s->p = np;
+        s->cap = nc;
+    }
+}
+
+fn sb_clear(s: *Sb) { s->len = 0; s->p[0] = 0; }
+
+fn sb_put(s: *Sb, t: *u8) {
+    if (t == null) { return; }
+    let n = strlen(t);
+    sb_reserve(s, n);
+    memcpy(s->p + s->len, t, n);
+    s->len = s->len + n;
+    s->p[s->len] = 0;
+}
+
+fn sb_putn(s: *Sb, t: *u8, n: int) {
+    sb_reserve(s, n);
+    memcpy(s->p + s->len, t, n);
+    s->len = s->len + n;
+    s->p[s->len] = 0;
+}
+
+fn sb_ch(s: *Sb, c: int) {
+    sb_reserve(s, 1);
+    s->p[s->len] = c as u8;
+    s->len = s->len + 1;
+    s->p[s->len] = 0;
+}
+
+fn sb_int(s: *Sb, v: int) {
+    var buf: u8[24];
+    var n = 0;
+    var neg = false;
+    var x = v;
+    if (x < 0) { neg = true; x = 0 - x; }
+    if (x == 0) { buf[0] = '0'; n = 1; }
+    while (x > 0) { buf[n] = ('0' + (x % 10)) as u8; n++; x = x / 10; }
+    if (neg) { sb_ch(s, '-'); }
+    while (n > 0) { n--; sb_ch(s, buf[n] as int); }
+}
+
+/// v / scale printed with up to `dec` decimals, trailing zeros removed:  sb_dec(s, 1250, 1000, 3) -> 1.25
+fn sb_dec(s: *Sb, v: int, scale: int, dec: int) {
+    var x = v;
+    if (x < 0) { sb_ch(s, '-'); x = 0 - x; }
+    var ip = x / scale;
+    var fp = x % scale;
+    sb_int(s, ip);
+    if (fp == 0) { return; }
+    var digits: u8[8];
+    var nd = 0;
+    var rem = fp;
+    while (nd < dec && rem > 0) {
+        rem = rem * 10;
+        digits[nd] = ('0' + rem / scale) as u8;
+        rem = rem % scale;
+        nd++;
+    }
+    while (nd > 0 && digits[nd - 1] == '0') { nd--; }
+    if (nd == 0) { return; }
+    sb_ch(s, '.');
+    for (i in 0..nd) { sb_ch(s, digits[i] as int); }
+}
+
+/// a number in thousandths (1500 -> 1.5)
+fn sb_milli(s: *Sb, v: int) { sb_dec(s, v, 1000, 3); }
+
+/// milliseconds as seconds: 350 -> "0.35s"
+fn sb_secs(s: *Sb, ms: int) { sb_dec(s, ms, 1000, 3); sb_ch(s, 's'); }
+
+fn sb_hex2(s: *Sb, v: int) {
+    let d = "0123456789abcdef";
+    sb_ch(s, d[(v >> 4) & 15] as int);
+    sb_ch(s, d[v & 15] as int);
+}
+
+/// "#rrggbb"
+fn sb_color(s: *Sb, c: int) {
+    sb_ch(s, '#');
+    sb_hex2(s, (c >> 16) & 255);
+    sb_hex2(s, (c >> 8) & 255);
+    sb_hex2(s, c & 255);
+}
+
+/// XML text / attribute escaping (&, <, >, quotes; control characters dropped)
+fn sb_esc(s: *Sb, t: *u8) {
+    if (t == null) { return; }
+    var i = 0;
+    while (t[i] != 0) {
+        let c = t[i] as int;
+        if (c == '&') { sb_put(s, "&amp;"); }
+        else if (c == '<') { sb_put(s, "&lt;"); }
+        else if (c == '>') { sb_put(s, "&gt;"); }
+        else if (c == 34) { sb_put(s, "&quot;"); }
+        else if (c == 39) { sb_put(s, "&#39;"); }
+        else if (c == 10) { sb_put(s, "&#10;"); }
+        else if (c == 9) { sb_put(s, "&#9;"); }
+        else if (c < 32) { }
+        else { sb_ch(s, c); }
+        i++;
+    }
+}
+
+fn sb_escn(s: *Sb, t: *u8, n: int) {
+    for (i in 0..n) {
+        let c = t[i] as int;
+        if (c == '&') { sb_put(s, "&amp;"); }
+        else if (c == '<') { sb_put(s, "&lt;"); }
+        else if (c == '>') { sb_put(s, "&gt;"); }
+        else if (c == 34) { sb_put(s, "&quot;"); }
+        else if (c == 39) { sb_put(s, "&#39;"); }
+        else if (c < 32) { }
+        else { sb_ch(s, c); }
+    }
+}
+
+/// a copy of the contents as a plain heap string (the builder stays usable)
+fn sb_take(s: *Sb) -> *u8 {
+    let r = alloc(s->len + 1) as *u8;
+    memcpy(r, s->p, s->len);
+    r[s->len] = 0;
+    return r;
+}
+
+/// FNV-1a over a byte range
+fn su_hash(p: *u8, n: int) -> int {
+    var h = 0xcbf29ce484222325;
+    for (i in 0..n) {
+        h = h ^ (p[i] as int);
+        h = h * 0x100000001b3;
+    }
+    return h;
+}
+
+fn su_str_eq(a: *u8, b: *u8) -> bool {
+    if (a == null || b == null) { return a == b; }
+    var i = 0;
+    while (a[i] != 0 && a[i] == b[i]) { i++; }
+    return a[i] == b[i];
+}
+
+fn su_str_dup(a: *u8) -> *u8 {
+    if (a == null) { return null; }
+    let n = strlen(a);
+    let r = alloc(n + 1) as *u8;
+    memcpy(r, a, n);
+    r[n] = 0;
+    return r;
+}
+
+fn su_starts(a: *u8, pre: *u8) -> bool {
+    var i = 0;
+    while (pre[i] != 0) { if (a[i] != pre[i]) { return false; } i++; }
+    return true;
+}
+
+fn su_find(a: *u8, ch: int) -> int {
+    var i = 0;
+    while (a[i] != 0) { if (a[i] as int == ch) { return i; } i++; }
+    return -1;
+}
+
+fn su_atoi(a: *u8) -> int {
+    var i = 0;
+    var neg = false;
+    var v = 0;
+    if (a[0] == '-') { neg = true; i = 1; }
+    while (a[i] >= '0' && a[i] <= '9') { v = v * 10 + (a[i] - '0'); i++; }
+    return neg ? 0 - v : v;
+}
+
+fn su_min(a: int, b: int) -> int { return a < b ? a : b; }
+fn su_max(a: int, b: int) -> int { return a > b ? a : b; }
+fn su_clamp(v: int, lo: int, hi: int) -> int { if (v < lo) { return lo; } if (v > hi) { return hi; } return v; }
+fn su_abs(a: int) -> int { return a < 0 ? 0 - a : a; }

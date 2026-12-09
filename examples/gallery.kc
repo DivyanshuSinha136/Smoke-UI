@@ -1,0 +1,138 @@
+// examples/gallery.kc -- every Smoke UI widget in one window.   kcs build examples/gallery.kc -o gallery
+import "smoke_ui.kc";
+
+var lbl_status: int;
+var prog: int;
+var ring: int;
+var modal: int;
+var theme_sel: int;
+var tick_n: int;
+var tabs_id: int;
+var page_widgets: int;
+var page_charts: int;
+var page_icons: int;
+
+fn on_toast(w: int) { ui_toast("Saved your changes", TONE_OK, 2600); }
+fn on_warn(w: int) { ui_toast("Disk almost full", TONE_WARN, 2600); }
+fn on_modal(w: int) { ui_show(modal); }
+fn on_theme(w: int) { ui_theme(ui_selected(w)); }
+fn on_slider(w: int) { ui_set_value(prog, ui_value(w)); ui_set_value(ring, ui_value(w)); ui_set_text(lbl_status, "Slider at"); }
+fn on_tick(arg: int) { tick_n++; }
+fn on_tab(w: int) {
+    let t = ui_selected(w);
+    ui_set_visible(page_widgets, t == 0); ui_set_visible(page_charts, t == 1); ui_set_visible(page_icons, t == 2);
+}
+
+fn main() -> int {
+    ui_init("Smoke UI gallery", 1000, 760);
+    let page = ui_vstack(14); ui_grow(page, 1);
+    ui_hstack(12);
+        ui_icon("smoke", 30); ui_tone(ui_last(), TONE_ACCENT); ui_loop(ui_last(), LP_FLOAT);
+        ui_heading("Smoke UI");
+        ui_badge("v1.0", TONE_ACCENT);
+        ui_spacer();
+        theme_sel = ui_select("Smoke|Ash|Midnight|Ember", 0); ui_width(theme_sel, 150); ui_on_change(theme_sel, on_theme);
+    ui_end();
+    tabs_id = ui_tabs("Widgets|Charts|Icons", 0); ui_on_change(tabs_id, on_tab);
+    page_widgets = ui_hstack(14); ui_grow(ui_last(), 1);
+        ui_vstack(14); ui_grow(ui_last(), 1);
+            ui_card();
+                ui_overline("Buttons");
+                ui_hstack(10);
+                    let b1 = ui_button_icon("Primary", "zap"); ui_on_click(b1, on_toast);
+                    let b2 = ui_button("Secondary"); ui_variant(b2, B_SECONDARY); ui_on_click(b2, on_warn);
+                    let b3 = ui_button("Ghost"); ui_variant(b3, B_GHOST);
+                    let b4 = ui_button("Delete"); ui_variant(b4, B_DANGER);
+                ui_end();
+                ui_hstack(10);
+                    ui_icon_button("settings"); ui_icon_button("bell"); ui_icon_button("heart"); ui_icon_button("share");
+                    let m = ui_button_icon("Open dialog", "layers"); ui_variant(m, B_SECONDARY); ui_on_click(m, on_modal);
+                ui_end();
+            ui_end();
+            ui_card();
+                ui_overline("Inputs");
+                ui_input("Your name");
+                ui_password("Password");
+                ui_select("Linux|Windows|Both", 2);
+                ui_checkbox("Remember me", true);
+                ui_hstack(18); ui_radio("Small", 1, false); ui_radio("Medium", 1, true); ui_radio("Large", 1, false); ui_end();
+                ui_switch("Dark mode", true);
+                lbl_status = ui_caption("Slider");
+                let sl = ui_slider(0, 100, 62); ui_on_change(sl, on_slider);
+            ui_end();
+        ui_end();
+        ui_vstack(14); ui_grow(ui_last(), 1);
+            ui_card();
+                ui_overline("Progress");
+                prog = ui_progress(62);
+                ui_progress(-1);
+                ui_hstack(18);
+                    ring = ui_ring(62, 72); ui_ring(35, 72); ui_tone(ui_last(), TONE_OK); ui_spinner(32);
+                ui_end();
+            ui_end();
+            ui_card();
+                ui_overline("Badges, chips, avatars");
+                ui_hstack(8); ui_badge("Neutral", TONE_DEFAULT); ui_badge("Online", TONE_OK); ui_badge("Warning", TONE_WARN); ui_badge("Failed", TONE_DANGER); ui_badge("Info", TONE_INFO); ui_end();
+                ui_hstack(8); ui_chip("Linux"); ui_chip("Windows"); let c = ui_chip("SVG"); ui_set_icon(c, "code"); ui_end();
+                ui_hstack(-6); ui_avatar("DS", 40); ui_avatar("KC", 40); ui_avatar("UI", 40); ui_avatar("+3", 40); ui_end();
+            ui_end();
+            ui_accordion("Accordion section", true);
+                ui_paragraph("Everything here is SVG: the widgets are turned into SVG markup, parsed, animated with SMIL and rasterized by Smoke UI itself.");
+            ui_end();
+        ui_end();
+    ui_end();
+    page_charts = ui_hstack(14); ui_grow(ui_last(), 1); ui_hide(ui_last());
+        ui_vstack(14); ui_grow(ui_last(), 1);
+            ui_card(); ui_overline("Revenue per day");
+                let bars = ui_bars(0, 190); var bv: int[7] = [42, 58, 35, 80, 66, 91, 74]; ui_chart_data(bars, &bv[0], 7); ui_chart_labels(bars, "Mon|Tue|Wed|Thu|Fri|Sat|Sun");
+            ui_end();
+            ui_card(); ui_overline("Visitors");
+                let ln = ui_lines(0, 190); var lv: int[9] = [12, 18, 15, 30, 26, 44, 39, 58, 52]; ui_chart_data(ln, &lv[0], 9); ui_chart_labels(ln, "Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep");
+            ui_end();
+        ui_end();
+        ui_card(); ui_width(ui_last(), 300);
+            ui_overline("Traffic sources");
+            let dn = ui_donut(200); var dv: int[4] = [48, 27, 17, 8]; ui_chart_data(dn, &dv[0], 4); ui_set_text(dn, "48%");
+            ui_hstack(8); ui_badge("Search", TONE_ACCENT); ui_badge("Social", TONE_INFO); ui_badge("Mail", TONE_OK); ui_end();
+        ui_end();
+    ui_end();
+    page_icons = ui_scroll(); ui_hide(ui_last());
+        ui_grid(8, 6);
+            for (i in 0..ICON_COUNT) {
+                let nm = icon_name(i);
+                ui_vstack(4); ui_align(ui_last(), ALIGN_CENTER);
+                    ui_icon(nm, 26); ui_caption(nm);
+                ui_end();
+            }
+        ui_end();
+    ui_end();
+    modal = ui_modal("Delete project?");
+        ui_paragraph("This cannot be undone. All files in the project will be removed.");
+        ui_hstack(10); ui_spacer(); ui_button("Cancel"); ui_variant(ui_last(), B_SECONDARY); ui_button("Delete"); ui_variant(ui_last(), B_DANGER); ui_end();
+    ui_end();
+    ui_timer(1000, on_tick, 0);
+    ui_run();
+    // headless: SMOKE_UI_HEADLESS=1 SMOKE_UI_SHOTS=dir ./gallery  writes screenshots of the main states
+    if (su_getenv("SMOKE_UI_HEADLESS") != null) {
+        var dir = su_getenv("SMOKE_UI_SHOTS");
+        if (dir == null) { dir = "/tmp"; }
+        let sb = sb_new();
+        sb_put(sb, dir); sb_put(sb, "/gallery-widgets.png"); ui_set_clock(3000); ui_screenshot(sb->p);
+        sb_clear(sb); sb_put(sb, dir); sb_put(sb, "/gallery-charts.png"); ui_set_selected(tabs_id, 1); on_tab(tabs_id); ui_set_clock(4500); ui_screenshot(sb->p);
+        sb_clear(sb); sb_put(sb, dir); sb_put(sb, "/gallery-icons.png"); ui_set_selected(tabs_id, 2); on_tab(tabs_id); ui_set_clock(6000); ui_screenshot(sb->p);
+        ui_set_selected(tabs_id, 0); on_tab(tabs_id);
+        ui_theme(THEME_ASH);
+        sb_clear(sb); sb_put(sb, dir); sb_put(sb, "/gallery-ash.png"); ui_set_clock(7000); ui_screenshot(sb->p);
+        ui_theme(THEME_MIDNIGHT);
+        sb_clear(sb); sb_put(sb, dir); sb_put(sb, "/gallery-midnight.png"); ui_set_clock(8000); ui_screenshot(sb->p);
+        ui_theme(THEME_EMBER);
+        sb_clear(sb); sb_put(sb, dir); sb_put(sb, "/gallery-ember.png"); ui_set_clock(9000); ui_screenshot(sb->p);
+        ui_theme(THEME_SMOKE);
+        ui_show(modal);
+        sb_clear(sb); sb_put(sb, dir); sb_put(sb, "/gallery-dialog.png"); ui_set_clock(10000 + 600); ui_screenshot(sb->p);
+        ui_hide(modal);
+        wp[theme_sel].flags = wp[theme_sel].flags | F_OPEN; g_focus = theme_sel;
+        sb_clear(sb); sb_put(sb, dir); sb_put(sb, "/gallery-select.png"); ui_set_clock(11000); ui_screenshot(sb->p);
+    }
+    return 0;
+}

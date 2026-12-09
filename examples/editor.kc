@@ -1,0 +1,26 @@
+// examples/editor.kc -- a tiny notes editor: a text area with selection and clipboard, a one-line title, live character count.
+import "smoke_ui.kc";
+
+var title: int; var body: int; var count: int;
+
+fn changed(id: int) {
+    ui_set_text(count, f"{strlen(wp[body].text)} characters");
+}
+
+fn copy_all(id: int) { ui_clipboard_set(wp[body].text); ui_toast("Copied to the clipboard", TONE_OK, 1500); }
+fn paste(id: int) { ui_set_text(body, ui_clipboard_text()); changed(0); }
+
+fn main() -> int {
+    ui_init("Notes", 560, 460);
+    ui_heading("Notes");
+    title = ui_input("Title"); ui_grow(title, 0);
+    body = ui_textarea("Write something. Select with the mouse or Shift+arrows, copy with Ctrl+C, paste with Ctrl+V.", 9);
+    ui_on_change(body, changed);
+    ui_hstack(8);
+      let c = ui_button_icon("Copy all", "copy"); ui_on_click(c, copy_all);
+      let p = ui_button("Replace with clipboard"); ui_on_click(p, paste);
+      count = ui_label("0 characters");
+    ui_end();
+    ui_run();
+    return 0;
+}

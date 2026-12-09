@@ -1,0 +1,1060 @@
+// core/svgdoc.kc -- the SVG engine: parses the SVG text that Smoke UI's widgets produce (any SVG within the
+// supported subset works, including your own ui_svg() markup), evaluates SMIL animations against the clock and
+// draws the result with core/raster.kc.
+//
+// Elements: svg g rect circle ellipse path text clipPath linearGradient radialGradient stop animate animateTransform
+// Styling:  presentation attributes and style="" (fill stroke color opacity fill-opacity stroke-width dasharray
+//           linecap linejoin font-size font-weight text-anchor letter-spacing transform), plus the theme classes
+//           f-<tok> s-<tok> t-<tok> (fill / stroke / color from the theme tokens), `mono`, `bg`, `dis`.
+
+const TG_OTHER = 0;
+const TG_SVG = 1;
+const TG_G = 2;
+const TG_RECT = 3;
+const TG_CIRCLE = 4;
+const TG_ELLIPSE = 5;
+const TG_PATH = 6;
+const TG_TEXT = 7;
+const TG_CLIP = 8;
+const TG_LGRAD = 9;
+const TG_RGRAD = 10;
+const TG_STOP = 11;
+const TG_ANIM = 12;
+const TG_ANIMXF = 13;
+const TG_LINE = 14;
+const TG_USE = 15;
+const TG_SYMBOL = 16;
+
+// colour encoding: >= 0 literal 0xRRGGBB; -1.. -13 theme token; -100 currentColor; -200 none; -300 unset (inherit)
+const C_UNSET = -300;
+const C_NONE = -200;
+const C_CURRENT = -100;
+
+// animated attributes
+const AT_OPACITY = 1;
+const AT_X = 2;
+const AT_Y = 3;
+const AT_W = 4;
+const AT_H = 5;
+const AT_CX = 6;
+const AT_CY = 7;
+const AT_R = 8;
+const AT_RX = 9;
+const AT_DASHOFF = 10;
+const AT_FOP = 11;
+const AT_TRANSFORM = 12;
+
+struct Node {
+    tag: int, parent: int, first: int, last: int, next: int,
+    id: *u8, cls: *u8, d: *u8, text: *u8,
+    x: float, y: float, w: float, h: float, rx: float, cx: float, cy: float, r: float,
+    x2: float, y2: float,
+    opacity: float, fop: float, sop: float, sw: float, dashoff: float,
+    fill: int, stroke: int, color: int, stopcol: int,
+    cap: int, join: int, dash_n: int, dash0: float, dash1: float, dash2: float, dash3: float,
+    fsize: float, weight: int, anchor: int, spacing: float, upper: int, dy: float, dy_em: int,
+    tf: Mat, has_tf: int, tx: float, ty: float, sscale: float,
+    clip_id: *u8, fill_ref: *u8, href: *u8, filter: int, wid: int, flags: int,
+    vbw: float, vbh: float, units_user: int, offset: float,
+    // classes
+    ftok: int, stok: int, ctok: int,
+    // animation (TG_ANIM / TG_ANIMXF)
+    a_attr: int, a_type: int, a_nv: int, a_comp: int, a_v: float[24], a_kt: float[8], a_spl: float[32], a_has_kt: int, a_spline: int,
+    a_dur: float, a_begin: float, a_rep: int, a_freeze: int, a_additive: int,
+    nanim: int
+}
+
+const NF_BG = 1;
+const NF_DIS = 2;
+const NF_MONO = 4;
+const NF_NOPT = 8;
+
+var nodes: *Node;
+var nn: int;
+var ncap: int;
+var doc_buf: *u8;            // the markup being parsed (modified in place)
+var doc_len: int;
+var sc_root: int;
+var sc_w: float; var sc_h: float;    // viewBox of the root
+var idx_ids: int[2048];              // node ids of gradients and clip paths
+var idx_n: int;
+var idx_all: int[4096];              // every other element that has an id (targets of <use>)
+var idx_all_n: int;
+var use_depth: int;
+var sc_time: float;                  // seconds since start: the clock animations run on
+var sc_anim_live: int;               // set while drawing when something is still animating
+var sc_light: *int;                  // per-widget hover / press brightness in permille (filled by the app, read for `bg` shapes)
+var sc_light_n: int;
+var sc_live: int[64];                // widgets whose animations are running in this frame
+var sc_live_n: int;
+var sc_live_full: int;               // an animation outside any widget group is running: treat the whole window as live
+var su_noshadow: int;
+var in_style: int;
+var bg_cache: *u32;          // the rendered background (the <g id="bg"> group), reused while its inputs are unchanged
+var bg_cache_n: int;
+var bg_key: int;
+var sc_bg_extra: int;        // extra inputs of the background (opacity, window shape): part of the cache key
+var sc_bg_stale: int;        // a partial draw met an invalid background cache: the caller must redraw everything
+
+fn tok_index(s: *u8, n: int) -> int {
+    if (n == 2 && s[0] == 'b' && s[1] == 'g') { return 1; }
+    if (n == 2 && s[0] == 's' && s[1] == '1') { return 2; }
+    if (n == 2 && s[0] == 's' && s[1] == '2') { return 3; }
+    if (n == 2 && s[0] == 'b' && s[1] == 'd') { return 4; }
+    if (n == 2 && s[0] == 't' && s[1] == 'x') { return 5; }
+    if (n == 2 && s[0] == 'm' && s[1] == 'u') { return 6; }
+    if (n == 2 && s[0] == 'a' && s[1] == 'c') { return 7; }
+    if (n == 3 && s[0] == 'a' && s[1] == 'c' && s[2] == '2') { return 8; }
+    if (n == 2 && s[0] == 'd' && s[1] == 'g') { return 9; }
+    if (n == 2 && s[0] == 'o' && s[1] == 'k') { return 10; }
+    if (n == 2 && s[0] == 'w' && s[1] == 'n') { return 11; }
+    if (n == 3 && s[0] == 'i' && s[1] == 'n' && s[2] == 'f') { return 12; }
+    if (n == 4 && s[0] == 'o' && s[1] == 'n' && s[2] == 'a' && s[3] == 'c') { return 13; }
+    if (n == 4 && s[0] == 'n' && s[1] == 'o' && s[2] == 'n' && s[3] == 'e') { return 99; }
+    return 0;
+}
+
+fn tok_color(t: int) -> int {
+    if (t == 1) { return th.bg; } if (t == 2) { return th.s1; } if (t == 3) { return th.s2; } if (t == 4) { return th.bd; }
+    if (t == 5) { return th.tx; } if (t == 6) { return th.mu; } if (t == 7) { return th.ac; } if (t == 8) { return th.ac2; }
+    if (t == 9) { return th.dg; } if (t == 10) { return th.ok; } if (t == 11) { return th.wn; } if (t == 12) { return th.inf; }
+    if (t == 13) { return col_on(th.ac); }
+    return 0;
+}
+
+// ------------------------------------------------------------------ small parsing helpers
+
+fn sp_eq(s: *u8, n: int, lit: *u8) -> bool {
+    var i = 0;
+    while (i < n) { if (lit[i] == 0 || s[i] != lit[i]) { return false; } i++; }
+    return lit[n] == 0;
+}
+
+fn is_ws(c: int) -> bool { return c == 32 || c == 10 || c == 9 || c == 13; }
+
+fn str_float(s: *u8) -> float {
+    if (s == null) { return 0.0; }
+    pd_pos = 0;
+    return pd_num(s);
+}
+
+/// percent / px / plain number
+fn str_len(s: *u8) -> float { return str_float(s); }
+
+fn new_node(tag: int, parent: int) -> int {
+    if (nn >= ncap) {
+        let nc = ncap * 2;
+        let np = alloc(nc * sizeof(Node)) as *Node;
+        memcpy(np as *u8, nodes as *u8, nn * sizeof(Node));
+        free(nodes); nodes = np; ncap = nc;
+    }
+    let id = nn;
+    nn++;
+    let n = &nodes[id];
+    memset(n as *u8, 0, sizeof(Node));
+    n->tag = tag; n->parent = parent;
+    n->opacity = 1.0; n->fop = 1.0; n->sop = 1.0; n->sw = -1.0;
+    n->fill = C_UNSET; n->stroke = C_UNSET; n->color = C_UNSET; n->stopcol = 0;
+    n->cap = -1; n->join = -1; n->weight = 0; n->anchor = -1; n->fsize = -1.0; n->spacing = 0.0 - 1000.0;
+    n->tf = mat_id(); n->sscale = 1.0; n->wid = -1;
+    n->a_dur = 1.0; n->a_begin = 0.0;
+    if (parent >= 0) {
+        let p = &nodes[parent];
+        if (p->last != 0) { nodes[p->last].next = id; } else { p->first = id; }
+        p->last = id;
+    }
+    return id;
+}
+
+fn parse_color(s: *u8) -> int {
+    var i = 0;
+    while (is_ws(s[i] as int)) { i++; }
+    let p = s + i;
+    if (p[0] == '#') { let c = col_parse(p); return c < 0 ? C_NONE : c; }
+    if (sp_eq(p, strlen(p), "none") || sp_eq(p, strlen(p), "transparent")) { return C_NONE; }
+    if (sp_eq(p, strlen(p), "currentColor")) { return C_CURRENT; }
+    if (sp_eq(p, strlen(p), "white")) { return 0xffffff; }
+    if (sp_eq(p, strlen(p), "black")) { return 0; }
+    if (p[0] == 'u' && p[1] == 'r' && p[2] == 'l') { return -400; }       // gradient reference: see fill_ref
+    return C_NONE;
+}
+
+/// "url(#id)" -> pointer to the id (in place) or null
+fn url_id(s: *u8) -> *u8 {
+    var i = 0;
+    while (s[i] != 0 && s[i] != '#') { i++; }
+    if (s[i] != '#') { return null; }
+    i++;
+    let st = s + i;
+    var j = 0;
+    while (st[j] != 0 && st[j] != ')') { j++; }
+    // cannot terminate in place (the ')' belongs to the source), copy
+    let r = alloc(j + 1) as *u8;
+    memcpy(r, st, j); r[j] = 0;
+    return r;
+}
+
+fn parse_transform(n: *Node, s: *u8) {
+    var m = mat_id();
+    var i = 0;
+    while (s[i] != 0) {
+        while (s[i] != 0 && (is_ws(s[i] as int) || s[i] == ',')) { i++; }
+        if (s[i] == 0) { break; }
+        var j = i;
+        while (s[j] != 0 && s[j] != '(') { j++; }
+        let nm = s + i; let nl = j - i;
+        if (s[j] != '(') { break; }
+        pd_pos = j + 1;
+        var v: float[6]; var cnt = 0;
+        while (cnt < 6) {
+            let k = pd_skip(s, pd_pos);
+            if (s[k] == ')' || s[k] == 0) { pd_pos = k; break; }
+            v[cnt] = pd_num(s); cnt++;
+        }
+        i = pd_pos;
+        while (s[i] != 0 && s[i] != ')') { i++; }
+        if (s[i] == ')') { i++; }
+        var t = mat_id();
+        if (sp_eq(nm, nl, "translate")) { t = mat_translate(v[0], cnt > 1 ? v[1] : 0.0); }
+        else if (sp_eq(nm, nl, "scale")) { t = mat_scale(v[0], cnt > 1 ? v[1] : v[0]); }
+        else if (sp_eq(nm, nl, "rotate")) {
+            t = mat_rotate(v[0]);
+            if (cnt >= 3) { t = mat_mul(mat_translate(v[1], v[2]), mat_mul(t, mat_translate(0.0 - v[1], 0.0 - v[2]))); }
+        }
+        else if (sp_eq(nm, nl, "matrix") && cnt == 6) { t = Mat { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] }; }
+        m = mat_mul(m, t);
+    }
+    n->tf = m; n->has_tf = 1;
+}
+
+fn parse_dash(n: *Node, s: *u8) {
+    if (sp_eq(s, strlen(s), "none")) { n->dash_n = -1; return; }
+    pd_pos = 0;
+    var c = 0;
+    var v: float[4];
+    while (c < 4) {
+        let k = pd_skip(s, pd_pos);
+        if (s[k] == 0) { break; }
+        v[c] = pd_num(s); c++;
+    }
+    if (c == 1) { v[1] = v[0]; c = 2; }
+    n->dash0 = v[0]; n->dash1 = v[1]; n->dash2 = v[2]; n->dash3 = v[3];
+    n->dash_n = c;
+}
+
+/// presentation attribute or style declaration
+fn apply_prop(n: *Node, name: *u8, nl: int, v: *u8) {
+    if (sp_eq(name, nl, "fill")) { n->fill = parse_color(v); if (n->fill == -400) { n->fill_ref = url_id(v); } }
+    else if (sp_eq(name, nl, "stroke")) { n->stroke = parse_color(v); if (n->stroke == -400) { n->stroke = C_NONE; } }
+    else if (sp_eq(name, nl, "color")) { n->color = parse_color(v); }
+    else if (sp_eq(name, nl, "stop-color")) { n->stopcol = parse_color(v); }
+    else if (sp_eq(name, nl, "opacity")) { n->opacity = str_float(v); }
+    else if (sp_eq(name, nl, "fill-opacity")) { n->fop = str_float(v); }
+    else if (sp_eq(name, nl, "stop-opacity")) { n->fop = str_float(v); }
+    else if (sp_eq(name, nl, "stroke-opacity")) { n->sop = str_float(v); }
+    else if (sp_eq(name, nl, "stroke-width")) { n->sw = str_float(v); }
+    else if (sp_eq(name, nl, "stroke-dasharray")) { parse_dash(n, v); }
+    else if (sp_eq(name, nl, "stroke-dashoffset")) { n->dashoff = str_float(v); }
+    else if (sp_eq(name, nl, "stroke-linecap")) { n->cap = (v[0] == 'r') ? 1 : 0; }
+    else if (sp_eq(name, nl, "stroke-linejoin")) { n->join = (v[0] == 'r') ? 1 : 0; }
+    else if (sp_eq(name, nl, "font-size")) { n->fsize = str_float(v); }
+    else if (sp_eq(name, nl, "font-weight")) { n->weight = int(str_float(v)); }
+    else if (sp_eq(name, nl, "text-anchor")) { n->anchor = v[0] == 'm' ? 1 : (v[0] == 'e' ? 2 : 0); }
+    else if (sp_eq(name, nl, "letter-spacing")) { n->spacing = str_float(v); }
+    else if (sp_eq(name, nl, "text-transform")) { n->upper = v[0] == 'u' ? 1 : 0; }
+    else if (sp_eq(name, nl, "transform")) {
+        if (in_style != 0) {
+            // CSS transform in style="": only translateX(Npx) and scale(k) are understood
+            if (su_starts(v, "translateX")) { pd_pos = 11; n->tx = pd_num(v); }
+            else if (su_starts(v, "scale(")) { pd_pos = 6; n->sscale = pd_num(v); }
+        } else { parse_transform(n, v); }
+    }
+}
+
+fn parse_style(n: *Node, s: *u8) {
+    in_style = 1;
+    var i = 0;
+    while (s[i] != 0) {
+        while (s[i] == ' ' || s[i] == ';') { i++; }
+        if (s[i] == 0) { break; }
+        var j = i;
+        while (s[j] != 0 && s[j] != ':' && s[j] != ';') { j++; }
+        if (s[j] != ':') { break; }
+        let name = s + i; let nl = j - i;
+        var k = j + 1;
+        while (s[k] == ' ') { k++; }
+        var e = k;
+        var depth = 0;
+        while (s[e] != 0 && (s[e] != ';' || depth > 0)) { if (s[e] == '(') { depth++; } if (s[e] == ')') { depth--; } e++; }
+        // values are consumed in place: NUL-terminate by copying out
+        let v = alloc(e - k + 1) as *u8;
+        memcpy(v, s + k, e - k); v[e - k] = 0;
+        apply_prop(n, name, nl, v);
+        free(v);
+        i = e;
+    }
+    in_style = 0;
+}
+
+fn parse_classes(n: *Node, s: *u8) {
+    var i = 0;
+    while (s[i] != 0) {
+        while (s[i] == ' ') { i++; }
+        var j = i;
+        while (s[j] != 0 && s[j] != ' ') { j++; }
+        let l = j - i;
+        if (l >= 3 && s[i + 1] == '-') {
+            let t = tok_index(s + i + 2, l - 2);
+            if (s[i] == 'f') { if (t == 99) { n->ftok = -1; } else if (t > 0) { n->ftok = t; } }
+            else if (s[i] == 's') { if (t == 99) { n->stok = -1; } else if (t > 0) { n->stok = t; } }
+            else if (s[i] == 't') { if (t > 0) { n->ctok = t; } }
+        } else if (sp_eq(s + i, l, "bg")) { n->flags = n->flags | NF_BG; }
+        else if (sp_eq(s + i, l, "dis")) { n->flags = n->flags | NF_DIS; }
+        else if (sp_eq(s + i, l, "mono")) { n->flags = n->flags | NF_MONO; }
+        i = j;
+    }
+}
+
+fn parse_list_floats(s: *u8, out: *float, maxn: int) -> int {
+    pd_pos = 0;
+    var c = 0;
+    while (c < maxn) {
+        let k = pd_skip(s, pd_pos);
+        if (s[k] == 0) { break; }
+        if (s[k] == ';') { pd_pos = k + 1; continue; }
+        out[c] = pd_num(s); c++;
+        let k2 = pd_skip(s, pd_pos);
+        if (s[k2] == ';') { pd_pos = k2 + 1; }
+    }
+    return c;
+}
+
+fn parse_time(s: *u8) -> float {
+    if (sp_eq(s, strlen(s), "indefinite")) { return 0.0 - 1.0; }
+    var v = str_float(s);
+    var i = 0;
+    while ((s[i] >= '0' && s[i] <= '9') || s[i] == '.' || s[i] == '-') { i++; }
+    if (s[i] == 'm' && s[i + 1] == 's') { v = v / 1000.0; }
+    return v;
+}
+
+fn set_attr(n: *Node, name: *u8, nl: int, v: *u8) {
+    let t = n->tag;
+    if (t == TG_ANIM || t == TG_ANIMXF) {
+        if (sp_eq(name, nl, "attributeName")) {
+            if (sp_eq(v, strlen(v), "opacity")) { n->a_attr = AT_OPACITY; }
+            else if (sp_eq(v, strlen(v), "x")) { n->a_attr = AT_X; } else if (sp_eq(v, strlen(v), "y")) { n->a_attr = AT_Y; }
+            else if (sp_eq(v, strlen(v), "width")) { n->a_attr = AT_W; } else if (sp_eq(v, strlen(v), "height")) { n->a_attr = AT_H; }
+            else if (sp_eq(v, strlen(v), "cx")) { n->a_attr = AT_CX; } else if (sp_eq(v, strlen(v), "cy")) { n->a_attr = AT_CY; }
+            else if (sp_eq(v, strlen(v), "r")) { n->a_attr = AT_R; } else if (sp_eq(v, strlen(v), "rx")) { n->a_attr = AT_RX; }
+            else if (sp_eq(v, strlen(v), "stroke-dashoffset")) { n->a_attr = AT_DASHOFF; }
+            else if (sp_eq(v, strlen(v), "fill-opacity")) { n->a_attr = AT_FOP; }
+            else if (sp_eq(v, strlen(v), "transform")) { n->a_attr = AT_TRANSFORM; }
+        }
+        else if (sp_eq(name, nl, "type")) { n->a_type = v[0] == 't' ? 1 : (v[0] == 's' ? 2 : 3); }
+        else if (sp_eq(name, nl, "from")) { n->a_nv = su_max(n->a_nv, 2); var tmp: float[4]; let c = parse_list_floats(v, &tmp[0], 4); n->a_comp = su_max(n->a_comp, c); for (k in 0..c) { n->a_v[k] = tmp[k]; } }
+        else if (sp_eq(name, nl, "to")) { var tmp: float[4]; let c = parse_list_floats(v, &tmp[0], 4); n->a_comp = su_max(n->a_comp, c); n->a_nv = 2; for (k in 0..c) { n->a_v[n->a_comp + k] = tmp[k]; } }
+        else if (sp_eq(name, nl, "values")) {
+            // values are ';' separated groups of numbers
+            var cnt = 0; var comp = 1;
+            var i = 0;
+            // components per group: count numbers in the first group
+            var firstg = 0; var started = false;
+            while (v[i] != 0 && v[i] != ';') { if (!is_ws(v[i] as int) && v[i] != ',' && !started) { started = true; firstg++; } else if ((is_ws(v[i] as int) || v[i] == ',') && started) { started = false; } i++; }
+            comp = su_max(1, firstg);
+            var all: float[24];
+            pd_pos = 0;
+            var total = 0;
+            while (total < 24) {
+                let k = pd_skip(v, pd_pos);
+                if (v[k] == 0) { break; }
+                if (v[k] == ';') { pd_pos = k + 1; continue; }
+                all[total] = pd_num(v); total++;
+            }
+            n->a_comp = comp; n->a_nv = total / comp;
+            for (k in 0..total) { n->a_v[k] = all[k]; }
+        }
+        else if (sp_eq(name, nl, "dur")) { n->a_dur = parse_time(v); if (n->a_dur <= 0.0) { n->a_dur = 0.001; } }
+        else if (sp_eq(name, nl, "begin")) { n->a_begin = parse_time(v); }
+        else if (sp_eq(name, nl, "repeatCount")) { n->a_rep = v[0] == 'i' ? 1 : 0; }
+        else if (sp_eq(name, nl, "fill")) { n->a_freeze = v[0] == 'f' ? 1 : 0; }
+        else if (sp_eq(name, nl, "additive")) { n->a_additive = v[0] == 's' ? 1 : 0; }
+        else if (sp_eq(name, nl, "calcMode")) { n->a_spline = v[0] == 's' ? 1 : 0; }
+        else if (sp_eq(name, nl, "keyTimes")) { n->a_has_kt = parse_list_floats(v, &n->a_kt[0], 8); }
+        else if (sp_eq(name, nl, "keySplines")) { parse_list_floats(v, &n->a_spl[0], 32); }
+        return;
+    }
+    if (sp_eq(name, nl, "id")) { n->id = v; }
+    else if (sp_eq(name, nl, "class")) { n->cls = v; parse_classes(n, v); }
+    else if (sp_eq(name, nl, "style")) { parse_style(n, v); }
+    else if (sp_eq(name, nl, "x") || sp_eq(name, nl, "x1") || sp_eq(name, nl, "offset")) { n->x = str_float(v); if (nl == 6) { n->offset = n->x; } }
+    else if (sp_eq(name, nl, "y") || sp_eq(name, nl, "y1")) { n->y = str_float(v); }
+    else if (sp_eq(name, nl, "x2")) { n->x2 = str_float(v); }
+    else if (sp_eq(name, nl, "y2")) { n->y2 = str_float(v); }
+    else if (sp_eq(name, nl, "width")) { n->w = str_float(v); }
+    else if (sp_eq(name, nl, "height")) { n->h = str_float(v); }
+    else if (sp_eq(name, nl, "rx")) { n->rx = str_float(v); }
+    else if (sp_eq(name, nl, "cx")) { n->cx = str_float(v); }
+    else if (sp_eq(name, nl, "cy")) { n->cy = str_float(v); }
+    else if (sp_eq(name, nl, "r")) { n->r = str_float(v); }
+    else if (sp_eq(name, nl, "d")) { n->d = v; }
+    else if (sp_eq(name, nl, "dy")) { n->dy = str_float(v); n->dy_em = 0; var i = 0; while (v[i] != 0) { if (v[i] == 'e') { n->dy_em = 1; } i++; } }
+    else if (sp_eq(name, nl, "viewBox")) { var f: float[4]; parse_list_floats(v, &f[0], 4); n->vbw = f[2]; n->vbh = f[3]; }
+    else if (sp_eq(name, nl, "gradientUnits")) { n->units_user = v[0] == 'u' ? 1 : 0; }
+    else if (sp_eq(name, nl, "clip-path")) { n->clip_id = url_id(v); }
+    else if (sp_eq(name, nl, "href") || sp_eq(name, nl, "xlink:href")) { if (v[0] == '#') { n->href = v + 1; } }
+    else if (sp_eq(name, nl, "filter")) { n->filter = 1; }
+    else if (sp_eq(name, nl, "data-w")) { n->wid = int(str_float(v)); }
+    else { apply_prop(n, name, nl, v); }
+}
+
+fn tag_of(s: *u8, n: int) -> int {
+    if (sp_eq(s, n, "svg")) { return TG_SVG; }
+    if (sp_eq(s, n, "g")) { return TG_G; }
+    if (sp_eq(s, n, "rect")) { return TG_RECT; }
+    if (sp_eq(s, n, "circle")) { return TG_CIRCLE; }
+    if (sp_eq(s, n, "ellipse")) { return TG_ELLIPSE; }
+    if (sp_eq(s, n, "path")) { return TG_PATH; }
+    if (sp_eq(s, n, "text")) { return TG_TEXT; }
+    if (sp_eq(s, n, "clipPath")) { return TG_CLIP; }
+    if (sp_eq(s, n, "linearGradient")) { return TG_LGRAD; }
+    if (sp_eq(s, n, "radialGradient")) { return TG_RGRAD; }
+    if (sp_eq(s, n, "stop")) { return TG_STOP; }
+    if (sp_eq(s, n, "animate")) { return TG_ANIM; }
+    if (sp_eq(s, n, "animateTransform")) { return TG_ANIMXF; }
+    if (sp_eq(s, n, "line")) { return TG_LINE; }
+    if (sp_eq(s, n, "use")) { return TG_USE; }
+    if (sp_eq(s, n, "symbol")) { return TG_SYMBOL; }
+    return TG_OTHER;
+}
+
+/// decodes entities in place
+fn unescape_inplace(s: *u8, n: int) -> int {
+    var r = 0; var i = 0;
+    while (i < n) {
+        if (s[i] == '&') {
+            var j = i + 1;
+            while (j < n && s[j] != ';' && j - i < 10) { j++; }
+            if (j < n && s[j] == ';') {
+                let l = j - i - 1;
+                var cp = -1;
+                if (sp_eq(s + i + 1, l, "amp")) { cp = '&'; } else if (sp_eq(s + i + 1, l, "lt")) { cp = '<'; }
+                else if (sp_eq(s + i + 1, l, "gt")) { cp = '>'; } else if (sp_eq(s + i + 1, l, "quot")) { cp = '"'; }
+                else if (sp_eq(s + i + 1, l, "apos")) { cp = 39; }
+                else if (s[i + 1] == '#') {
+                    var v = 0;
+                    if (s[i + 2] == 'x') { for (k in i + 3..j) { v = v * 16 + su_hexval(s[k] as int); } }
+                    else { for (k in i + 2..j) { v = v * 10 + (s[k] - '0'); } }
+                    cp = v;
+                }
+                if (cp >= 0) {
+                    if (cp < 128) { s[r] = cp as u8; r++; }
+                    else if (cp < 2048) { s[r] = (0xC0 | (cp >> 6)) as u8; s[r + 1] = (0x80 | (cp & 63)) as u8; r = r + 2; }
+                    else { s[r] = (0xE0 | (cp >> 12)) as u8; s[r + 1] = (0x80 | ((cp >> 6) & 63)) as u8; s[r + 2] = (0x80 | (cp & 63)) as u8; r = r + 3; }
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        s[r] = s[i]; r++; i++;
+    }
+    s[r] = 0;
+    return r;
+}
+
+/// parses `buf` (modified in place, must stay alive while the scene is used) into the node arena
+fn svg_parse(buf: *u8, len: int) {
+    if (nodes == null) { ncap = 2048; nodes = alloc(ncap * sizeof(Node)) as *Node; }
+    nn = 0; idx_n = 0; idx_all_n = 0;
+    doc_buf = buf; doc_len = len;
+    let root = new_node(TG_G, -1);          // virtual root
+    nodes[root].first = 0; nodes[root].last = 0;
+    sc_root = root;
+    var cur = root;
+    var i = 0;
+    var forced = -1;                         // index of a '<' that was overwritten by a text terminator
+    while (i < len) {
+        if (buf[i] != '<' && i != forced) {
+            // character data: only text elements keep it
+            var j = i;
+            while (j < len && buf[j] != '<') { j++; }
+            if (nodes[cur].tag == TG_TEXT) {
+                buf[j] = 0;
+                unescape_inplace(buf + i, j - i);
+                nodes[cur].text = buf + i;
+                forced = j;
+            }
+            i = j;
+            continue;
+        }
+        if (i == forced) { forced = -1; }
+        if (buf[i + 1] == '?') { while (i < len && !(buf[i] == '?' && buf[i + 1] == '>')) { i++; } i = i + 2; continue; }
+        if (buf[i + 1] == '!') {
+            if (buf[i + 2] == '-') { while (i < len && !(buf[i] == '-' && buf[i + 1] == '-' && buf[i + 2] == '>')) { i++; } i = i + 3; continue; }
+            if (buf[i + 2] == '[') { while (i < len && !(buf[i] == ']' && buf[i + 1] == ']' && buf[i + 2] == '>')) { i++; } i = i + 3; continue; }
+            while (i < len && buf[i] != '>') { i++; }
+            i++; continue;
+        }
+        if (buf[i + 1] == '/') {
+            while (i < len && buf[i] != '>') { i++; }
+            i++;
+            if (nodes[cur].parent >= 0) { cur = nodes[cur].parent; }
+            continue;
+        }
+        // start tag
+        var j = i + 1;
+        while (j < len && !is_ws(buf[j] as int) && buf[j] != '>' && buf[j] != '/') { j++; }
+        let tag = tag_of(buf + i + 1, j - i - 1);
+        let nid = new_node(tag, cur);
+        var selfclose = false;
+        // attributes
+        while (j < len) {
+            while (j < len && is_ws(buf[j] as int)) { j++; }
+            if (buf[j] == '>') { j++; break; }
+            if (buf[j] == '/' && buf[j + 1] == '>') { selfclose = true; j = j + 2; break; }
+            var k = j;
+            while (k < len && buf[k] != '=' && !is_ws(buf[k] as int) && buf[k] != '>' && buf[k] != '/') { k++; }
+            let name = buf + j; let nl = k - j;
+            if (buf[k] != '=') { j = k + 1; continue; }
+            let q = buf[k + 1];
+            var vs = k + 2;
+            var ve = vs;
+            while (ve < len && buf[ve] != q) { ve++; }
+            buf[ve] = 0;
+            let ul = unescape_inplace(buf + vs, ve - vs);
+            if (tag != TG_OTHER) { set_attr(&nodes[nid], name, nl, buf + vs); }
+            j = ve + 1;
+        }
+        if (tag == TG_ANIM || tag == TG_ANIMXF) {
+            // attach to the parent's animation count
+            nodes[cur].nanim++;
+        }
+        if (tag == TG_CLIP || tag == TG_LGRAD || tag == TG_RGRAD) { if (idx_n < 2048 && nodes[nid].id != null) { idx_ids[idx_n] = nid; idx_n++; } }
+        else if (tag != TG_OTHER && tag != TG_ANIM && tag != TG_ANIMXF && tag != TG_STOP && nodes[nid].id != null && idx_all_n < 4096) { idx_all[idx_all_n] = nid; idx_all_n++; }
+        if (nodes[nid].tag == TG_SVG && nid == 1) { sc_w = nodes[nid].vbw > 0.0 ? nodes[nid].vbw : nodes[nid].w; sc_h = nodes[nid].vbh > 0.0 ? nodes[nid].vbh : nodes[nid].h; }
+        if (!selfclose) { cur = nid; }
+        i = j;
+    }
+}
+
+/// any element with this id (the target of a <use>)
+fn find_any(id: *u8) -> int {
+    if (id == null) { return -1; }
+    for (k in 0..idx_all_n) {
+        let n = &nodes[idx_all[k]];
+        if (n->id != null && su_str_eq(n->id, id)) { return idx_all[k]; }
+    }
+    return find_ref(id);
+}
+
+fn find_ref(id: *u8) -> int {
+    if (id == null) { return -1; }
+    for (k in 0..idx_n) {
+        let n = &nodes[idx_ids[k]];
+        if (n->id != null && su_str_eq(n->id, id)) { return idx_ids[k]; }
+    }
+    return -1;
+}
+
+// ------------------------------------------------------------------ animation
+
+/// cubic-bezier easing: x(t) = progress -> y
+fn spline_ease(p: float, x1: float, y1: float, x2: float, y2: float) -> float {
+    var t = p;
+    for (it in 0..8) {
+        let u = 1.0 - t;
+        let x = 3.0 * u * u * t * x1 + 3.0 * u * t * t * x2 + t * t * t;
+        let dx = 3.0 * u * u * x1 + 6.0 * u * t * (x2 - x1) + 3.0 * t * t * (1.0 - x2);
+        if (fabsf(dx) < 0.0001) { break; }
+        t = t - (x - p) / dx;
+        if (t < 0.0) { t = 0.0; }
+        if (t > 1.0) { t = 1.0; }
+    }
+    let u = 1.0 - t;
+    return 3.0 * u * u * t * y1 + 3.0 * u * t * t * y2 + t * t * t;
+}
+
+/// the animated value of component c at the current time; returns false while the animation is inactive
+fn anim_value(a: *Node, c: int, out: *float) -> bool {
+    var local = sc_time - a->a_begin;
+    if (a->a_begin < 0.0 || local < 0.0) {
+        if (a->a_begin >= 0.0) { sc_anim_live = 1; }
+        return false;
+    }
+    var p = 0.0;
+    if (a->a_rep != 0) {
+        sc_anim_live = 1;
+        let k = ffloor(local / a->a_dur);
+        local = local - float(k) * a->a_dur;
+        p = local / a->a_dur;
+    } else if (local >= a->a_dur) {
+        if (a->a_freeze == 0) { return false; }
+        p = 1.0;
+    } else { sc_anim_live = 1; p = local / a->a_dur; }
+    let nv = a->a_nv;
+    let comp = a->a_comp;
+    if (nv < 2) { return false; }
+    // segment
+    var seg = 0; var lp = p;
+    if (a->a_has_kt >= nv) {
+        seg = nv - 2;
+        for (i in 0..nv - 1) { if (p < a->a_kt[i + 1] || i == nv - 2) { seg = i; break; } }
+        let span = a->a_kt[seg + 1] - a->a_kt[seg];
+        lp = span > 0.0 ? (p - a->a_kt[seg]) / span : 1.0;
+        if (lp > 1.0) { lp = 1.0; } if (lp < 0.0) { lp = 0.0; }
+    } else {
+        let sf = p * float(nv - 1);
+        seg = int(sf);
+        if (seg > nv - 2) { seg = nv - 2; }
+        lp = sf - float(seg);
+    }
+    if (a->a_spline != 0) {
+        let si = seg * 4;
+        if (nv == 2) { lp = spline_ease(lp, a->a_spl[0], a->a_spl[1], a->a_spl[2], a->a_spl[3]); }
+        else { lp = spline_ease(lp, a->a_spl[si], a->a_spl[si + 1], a->a_spl[si + 2], a->a_spl[si + 3]); }
+    }
+    let v0 = a->a_v[seg * comp + c];
+    let v1 = a->a_v[(seg + 1) * comp + c];
+    *out = v0 + (v1 - v0) * lp;
+    return true;
+}
+
+// ------------------------------------------------------------------ drawing
+
+struct Style {
+    fill: int, stroke: int, color: int, fop: float, sop: float, sw: float, cap: int, join: int,
+    fsize: float, weight: int, anchor: int, spacing: float, upper: int, mono: int,
+    dash_n: int, d0: float, d1: float, d2: float, d3: float, wid: int
+}
+
+fn style_default() -> Style {
+    return Style { fill: 0, stroke: C_NONE, color: 0, fop: 1.0, sop: 1.0, sw: 1.0, cap: 0, join: 0,
+        fsize: 16.0, weight: 400, anchor: 0, spacing: 0.0, upper: 0, mono: 0, dash_n: 0, d0: 0.0, d1: 0.0, d2: 0.0, d3: 0.0, wid: -1 };
+}
+
+fn resolve_color(c: int, st: *Style) -> int {
+    if (c == C_CURRENT) { return st->color; }
+    return c;
+}
+
+/// applies a node's own style over the inherited one
+fn style_merge(st: *Style, n: *Node) {
+    if (n->ftok != 0) { st->fill = n->ftok < 0 ? C_NONE : tok_color(n->ftok); }
+    if (n->fill != C_UNSET) { st->fill = n->fill == -400 ? st->fill : n->fill; }
+    if (n->stok != 0) { st->stroke = n->stok < 0 ? C_NONE : tok_color(n->stok); }
+    if (n->stroke != C_UNSET) { st->stroke = n->stroke; }
+    if (n->ctok != 0) { st->color = tok_color(n->ctok); }
+    if (n->color != C_UNSET) { st->color = n->color; }
+    if (n->fop != 1.0 || n->tag == TG_RECT) { }
+    if (n->fop != 1.0) { st->fop = n->fop; }
+    if (n->sop != 1.0) { st->sop = n->sop; }
+    if (n->sw >= 0.0) { st->sw = n->sw; }
+    if (n->cap >= 0) { st->cap = n->cap; }
+    if (n->join >= 0) { st->join = n->join; }
+    if (n->fsize >= 0.0) { st->fsize = n->fsize; }
+    if (n->weight != 0) { st->weight = n->weight; }
+    if (n->anchor >= 0) { st->anchor = n->anchor; }
+    if (n->spacing > -999.0) { st->spacing = n->spacing; }
+    if (n->upper != 0) { st->upper = 1; }
+    if ((n->flags & NF_MONO) != 0) { st->mono = 1; }
+    if (n->dash_n != 0) {
+        if (n->dash_n < 0) { st->dash_n = 0; }
+        else { st->dash_n = n->dash_n; st->d0 = n->dash0; st->d1 = n->dash1; st->d2 = n->dash2; st->d3 = n->dash3; }
+    }
+    if (n->wid >= 0) { st->wid = n->wid; }
+}
+
+fn clip_intersect(x0: float, y0: float, x1: float, y1: float) {
+    let ax = su_max(clip_x0, ffloor(x0));
+    let ay = su_max(clip_y0, ffloor(y0));
+    let bx = su_min(clip_x1, fceil(x1));
+    let by = su_min(clip_y1, fceil(y1));
+    clip_x0 = ax; clip_y0 = ay; clip_x1 = su_max(ax, bx); clip_y1 = su_max(ay, by);
+}
+
+fn setup_gradient(g: int, bx: float, by: float, bw: float, bh: float) -> bool {
+    let gn = &nodes[g];
+    var c = gn->first;
+    var cnt = 0;
+    while (c != 0 && cnt < 8) {
+        let s = &nodes[c];
+        if (s->tag == TG_STOP) {
+            gr_off[cnt] = s->offset;
+            gr_col[cnt] = s->stopcol < 0 ? (s->stopcol == C_CURRENT ? 0 : tok_color(0 - s->stopcol)) : s->stopcol;
+            gr_op[cnt] = s->fop;
+            cnt++;
+        }
+        c = s->next;
+    }
+    gr_n = cnt;
+    if (cnt == 0) { return false; }
+    if (gn->tag == TG_LGRAD) {
+        pt_kind = PK_LINEAR;
+        // x1,y1 are stored in x,y ; x2,y2 in x2,y2 ; defaults 0,0 -> 1,0 per SVG (x2 default 100%)
+        var x2 = gn->x2; var y2 = gn->y2;
+        if (gn->x2 == 0.0 && gn->y2 == 0.0 && gn->units_user == 0) { x2 = 1.0; }
+        if (gn->units_user != 0) { gr_x1 = gn->x; gr_y1 = gn->y; gr_x2 = x2; gr_y2 = y2; }
+        else { gr_x1 = bx + gn->x * bw; gr_y1 = by + gn->y * bh; gr_x2 = bx + x2 * bw; gr_y2 = by + y2 * bh; }
+        // gradient coordinates live in user space: map to device (translate/scale only)
+        let ax = tx(gr_x1, gr_y1); let ay = ty(gr_x1, gr_y1); let ex = tx(gr_x2, gr_y2); let ey = ty(gr_x2, gr_y2);
+        gr_x1 = ax; gr_y1 = ay; gr_x2 = ex; gr_y2 = ey;
+    } else {
+        pt_kind = PK_RADIAL;
+        var cx = gn->cx; var cy = gn->cy; var r = gn->r;
+        if (gn->units_user == 0) {
+            if (cx == 0.0 && cy == 0.0) { cx = 0.5; cy = 0.5; }
+            if (r == 0.0) { r = 0.5; }
+            cx = bx + cx * bw; cy = by + cy * bh; r = r * fmaxf(bw, bh);
+        }
+        let dxs = fsqrt(cur_m.a * cur_m.a + cur_m.b * cur_m.b);
+        gr_x1 = tx(cx, cy); gr_y1 = ty(cx, cy); gr_r = r * dxs;
+    }
+    return true;
+}
+
+fn apply_fill_paint(st: *Style, n: *Node, bx: float, by: float, bw: float, bh: float) -> bool {
+    if (n->fill_ref != null && n->fill == -400) {
+        let g = find_ref(n->fill_ref);
+        if (g >= 0 && setup_gradient(g, bx, by, bw, bh)) { pt_alpha = st->fop; return true; }
+        return false;
+    }
+    let c = resolve_color(st->fill, st);
+    if (c == C_NONE || c < 0) { return false; }
+    paint_solid(c, st->fop);
+    return true;
+}
+
+/// soft drop shadow of a rounded rectangle (blur 18px, offset 8px), computed from the signed distance to the
+/// shape: only the visible ring around the card is touched, the part under it is skipped
+fn shadow_rect(x: float, y: float, w: float, h: float, r0: float) {
+    // device-space box (translate / scale transforms only)
+    let dx0 = tx(x, y); let dy0 = ty(x, y);
+    let dx1 = tx(x + w, y + h); let dy1 = ty(x + w, y + h);
+    let bx = fminf(dx0, dx1); let by = fminf(dy0, dy1);
+    let bw = fabsf(dx1 - dx0); let bh = fabsf(dy1 - dy0);
+    var r = r0 * fabsf(cur_m.a);
+    if (r > bw / 2.0) { r = bw / 2.0; }
+    if (r > bh / 2.0) { r = bh / 2.0; }
+    let blur = 18.0;
+    let off = 8.0;
+    let amp = th.dark != 0 ? 0.34 : 0.16;
+    if (gpu_on != 0) { glr_shadow(bx, by, bw, bh, r, blur, off, amp); return; }
+    let cx = bx + bw / 2.0; let cy = by + bh / 2.0 + off;
+    let hx = bw / 2.0 - r; let hy = bh / 2.0 - r;
+    let x0 = su_max(clip_x0, ffloor(bx - blur));
+    let x1 = su_min(clip_x1, fceil(bx + bw + blur));
+    let y0 = su_max(clip_y0, ffloor(by - blur));
+    let y1 = su_min(clip_y1, fceil(by + bh + blur + off));
+    pt_kind = PK_SOLID; pt_color = 0; pt_alpha = 1.0; pt_lighten = 0;
+    let ix0 = fceil(bx + r); let ix1 = ffloor(bx + bw - r);
+    let iy0 = fceil(by + r); let iy1 = ffloor(by + bh - r);
+    for (py in y0..y1) {
+        let inner = py >= iy0 && py < iy1;
+        var px = x0;
+        while (px < x1) {
+            if (inner && px >= ix0 && px < ix1) { px = ix1; continue; }       // hidden under the card
+            let qx = fabsf(float(px) + 0.5 - cx) - hx;
+            let qy = fabsf(float(py) + 0.5 - cy) - hy;
+            let mx = fmaxf(qx, 0.0); let my = fmaxf(qy, 0.0);
+            let d = fsqrt(mx * mx + my * my) + fminf(fmaxf(qx, qy), 0.0) - r;
+            if (d < blur) {
+                var t = d / blur;
+                if (t < 0.0) { t = 0.0; }
+                let k = 1.0 - t;
+                px_blend(px, py, amp * k * k);
+            }
+            px++;
+        }
+    }
+}
+
+fn node_geo_anim(n: *Node, g: *Node) {
+    // copies animated values into g (a scratch copy of the numeric fields)
+    var c = n->first;
+    while (c != 0) {
+        let a = &nodes[c];
+        if (a->tag == TG_ANIM) {
+            var v = 0.0;
+            if (anim_value(a, 0, &v)) {
+                if (a->a_attr == AT_OPACITY) { g->opacity = v; }
+                else if (a->a_attr == AT_X) { g->x = v; } else if (a->a_attr == AT_Y) { g->y = v; }
+                else if (a->a_attr == AT_W) { g->w = v; } else if (a->a_attr == AT_H) { g->h = v; }
+                else if (a->a_attr == AT_CX) { g->cx = v; } else if (a->a_attr == AT_CY) { g->cy = v; }
+                else if (a->a_attr == AT_R) { g->r = v; } else if (a->a_attr == AT_RX) { g->rx = v; }
+                else if (a->a_attr == AT_DASHOFF) { g->dashoff = v; }
+                else if (a->a_attr == AT_FOP) { g->fop = v; }
+            }
+        } else if (a->tag == TG_ANIMXF) {
+            var v0 = 0.0; var v1 = 0.0; var v2 = 0.0;
+            if (anim_value(a, 0, &v0)) {
+                if (a->a_comp > 1) { anim_value(a, 1, &v1); }
+                if (a->a_comp > 2) { anim_value(a, 2, &v2); }
+                var m = mat_id();
+                if (a->a_type == 1) { m = mat_translate(v0, v1); }
+                else if (a->a_type == 2) { m = mat_scale(v0, a->a_comp > 1 ? v1 : v0); }
+                else {
+                    m = mat_rotate(v0);
+                    if (a->a_comp >= 3) { m = mat_mul(mat_translate(v1, v2), mat_mul(m, mat_translate(0.0 - v1, 0.0 - v2))); }
+                }
+                g->tf = m; g->has_tf = 1;
+            }
+        }
+        c = a->next;
+    }
+}
+
+fn sc_mark_live(wid: int) {
+    if (wid < 0) { sc_live_full = 1; return; }
+    for (i in 0..sc_live_n) { if (sc_live[i] == wid) { return; } }
+    if (sc_live_n < 64) { sc_live[sc_live_n] = wid; sc_live_n++; } else { sc_live_full = 1; }
+}
+
+fn draw_children(n: *Node, st: *Style) {
+    var c = n->first;
+    while (c != 0) {
+        draw_node(c, st);
+        c = nodes[c].next;
+    }
+}
+
+fn draw_node(id: int, parent: *Style) {
+    let n0 = &nodes[id];
+    let t = n0->tag;
+    if (t == TG_OTHER || t == TG_SYMBOL || t == TG_CLIP || t == TG_LGRAD || t == TG_RGRAD || t == TG_STOP || t == TG_ANIM || t == TG_ANIMXF) { return; }
+    var geo: Node;
+    memcpy(&geo as *u8, n0 as *u8, sizeof(Node));
+    if (t == TG_G && n0->id != null && n0->id[0] == 'b' && n0->id[1] == 'g' && n0->id[2] == 0 && n0->nanim == 0) {
+        // the background never animates: draw it once per (size, theme) and copy it afterwards
+        if (gpu_on != 0) {
+            // the GPU redraws the background directly (the framebuffer object keeps the rest of the frame)
+            if (gfx_alpha != 0) { glr_clear_clip(); }
+            var stg = *parent;
+            let sag = g_alpha;
+            g_alpha = g_alpha * n0->opacity;
+            draw_children(n0, &stg);
+            g_alpha = sag;
+            return;
+        }
+        let key = (gfx_w * 100003 + gfx_h) * 31 + th.bg * 7 + th.ac * 13 + th.ac2 * 17 + th.dark + sc_bg_extra * 977;
+        let n = gfx_w * gfx_h;
+        if (bg_cache != null && bg_cache_n == n && bg_key == key) {
+            // copy only the part inside the clip rectangle
+            for (yy in clip_y0..clip_y1) { memcpy((gfx_px as *u8) + (yy * gfx_w + clip_x0) * 4, (bg_cache as *u8) + (yy * gfx_w + clip_x0) * 4, (clip_x1 - clip_x0) * 4); }
+            return;
+        }
+        var st0 = *parent;
+        let sa0 = g_alpha;
+        g_alpha = g_alpha * n0->opacity;
+        if (gfx_alpha != 0 && clip_x0 == 0 && clip_y0 == 0 && clip_x1 == gfx_w && clip_y1 == gfx_h) { gfx_clear_transparent(); }
+        if (clip_x0 != 0 || clip_y0 != 0 || clip_x1 != gfx_w || clip_y1 != gfx_h) { sc_bg_stale = 1; }
+        draw_children(n0, &st0);
+        g_alpha = sa0;
+        if (bg_cache != null && bg_cache_n != n) { free(bg_cache); bg_cache = null; }
+        if (bg_cache == null) { bg_cache = alloc(n * 4) as *u32; }
+        bg_cache_n = n; bg_key = key;
+        memcpy(bg_cache as *u8, gfx_px as *u8, n * 4);
+        return;
+    }
+    let live_before = sc_anim_live;
+    sc_anim_live = 0;
+    if (n0->nanim > 0) { node_geo_anim(n0, &geo); }
+    let live_here = sc_anim_live;
+    sc_anim_live = live_before | live_here;
+    let n = &geo;
+    var st = *parent;
+    style_merge(&st, n);
+
+    let saved_m = cur_m;
+    let saved_alpha = g_alpha;
+    let sx0 = clip_x0; let sy0 = clip_y0; let sx1 = clip_x1; let sy1 = clip_y1;
+
+    g_alpha = g_alpha * n->opacity;
+    if ((n->flags & NF_DIS) != 0) { g_alpha = g_alpha * 0.42; }
+    if (n->has_tf != 0) { cur_m = mat_mul(cur_m, n->tf); }
+    if (n->tx != 0.0) { cur_m = mat_mul(cur_m, mat_translate(n->tx, 0.0)); }
+
+    if (n->clip_id != null) {
+        let cn = find_ref(n->clip_id);
+        if (cn >= 0) {
+            let r = nodes[cn].first;
+            if (r != 0) {
+                let rn = &nodes[r];
+                let x0 = tx(rn->x, rn->y); let y0 = ty(rn->x, rn->y);
+                let x1 = tx(rn->x + rn->w, rn->y + rn->h); let y1 = ty(rn->x + rn->w, rn->y + rn->h);
+                clip_intersect(fminf(x0, x1), fminf(y0, y1), fmaxf(x0, x1), fmaxf(y0, y1));
+            }
+        }
+    }
+
+    var hover_adj = 0;
+    if ((n->flags & NF_BG) != 0 && st.wid >= 0 && sc_light != null && st.wid < sc_light_n) { hover_adj = sc_light[st.wid]; }
+    if (live_here != 0) { sc_mark_live(st.wid); }
+
+    if (clip_x1 > clip_x0 && clip_y1 > clip_y0 && g_alpha > 0.002) {
+        if (t == TG_G) { draw_children(n, &st); }
+        else if (t == TG_SVG) {
+            // nested svg (ui_svg): position, scale the viewBox, clip
+            if (id != 1 && n->w > 0.0 && n->h > 0.0) {
+                cur_m = mat_mul(cur_m, mat_translate(n->x, n->y));
+                let x0 = tx(0.0, 0.0); let y0 = ty(0.0, 0.0); let x1 = tx(n->w, n->h); let y1 = ty(n->w, n->h);
+                clip_intersect(x0, y0, x1, y1);
+                if (n->vbw > 0.0 && n->vbh > 0.0) { cur_m = mat_mul(cur_m, mat_scale(n->w / n->vbw, n->h / n->vbh)); }
+            }
+            draw_children(n, &st);
+        }
+        else if (t == TG_USE) { draw_use(n, &st); }
+        else if (t == TG_RECT || t == TG_CIRCLE || t == TG_ELLIPSE || t == TG_PATH || t == TG_LINE) {
+            draw_shape(n, &st, hover_adj);
+        }
+        else if (t == TG_TEXT) { draw_text_node(n, &st); }
+    }
+
+    cur_m = saved_m; g_alpha = saved_alpha;
+    clip_x0 = sx0; clip_y0 = sy0; clip_x1 = sx1; clip_y1 = sy1;
+}
+
+/// <use href="#id" x y [width height]>: draws the referenced element (a <symbol> is scaled from its viewBox to width x height)
+fn draw_use(n: *Node, st: *Style) {
+    if (n->href == null || use_depth >= 8) { return; }
+    let tid = find_any(n->href);
+    if (tid < 0) { return; }
+    use_depth++;
+    let saved = cur_m;
+    cur_m = mat_mul(cur_m, mat_translate(n->x, n->y));
+    let tn = &nodes[tid];
+    if (tn->tag == TG_SYMBOL) {
+        let sx0 = clip_x0; let sy0 = clip_y0; let sx1 = clip_x1; let sy1 = clip_y1;
+        if (n->w > 0.0 && n->h > 0.0) {
+            let x0 = tx(0.0, 0.0); let y0 = ty(0.0, 0.0); let x1 = tx(n->w, n->h); let y1 = ty(n->w, n->h);
+            clip_intersect(fminf(x0, x1), fminf(y0, y1), fmaxf(x0, x1), fmaxf(y0, y1));
+            if (tn->vbw > 0.0 && tn->vbh > 0.0) { cur_m = mat_mul(cur_m, mat_scale(n->w / tn->vbw, n->h / tn->vbh)); }
+        }
+        var st2 = *st;
+        style_merge(&st2, tn);
+        draw_children(tn, &st2);
+        clip_x0 = sx0; clip_y0 = sy0; clip_x1 = sx1; clip_y1 = sy1;
+    } else {
+        draw_node(tid, st);
+    }
+    cur_m = saved;
+    use_depth--;
+}
+
+fn draw_shape(n: *Node, st: *Style, hover_adj: int) {
+    var bx = 0.0; var by = 0.0; var bw = 0.0; var bh = 0.0;
+    path_reset();
+    let t = n->tag;
+    if (t == TG_RECT && cur_m.b == 0.0 && cur_m.c == 0.0 && cur_m.a > 0.0 && cur_m.d > 0.0 && st->dash_n == 0) {
+        // axis-aligned rectangle: distance-field fast path
+        let dx0 = tx(n->x, n->y); let dy0 = ty(n->x, n->y);
+        let dw = n->w * cur_m.a; let dh = n->h * cur_m.d;
+        let rr = n->rx * cur_m.a;
+        if (n->filter != 0 && su_noshadow == 0) { shadow_rect(n->x, n->y, n->w, n->h, n->rx); }
+        pt_lighten = hover_adj;
+        pt_kind = PK_SOLID;
+        if (apply_fill_paint(st, n, n->x, n->y, n->w, n->h)) { rrect_fill_fast(dx0, dy0, dw, dh, rr); }
+        let sc0 = resolve_color(st->stroke, st);
+        if (sc0 != C_NONE && sc0 >= 0 && st->sw > 0.0) {
+            pt_kind = PK_SOLID; paint_solid(sc0, st->sop); pt_lighten = hover_adj;
+            rrect_stroke_fast(dx0, dy0, dw, dh, rr, st->sw * cur_m.a);
+        }
+        pt_lighten = 0;
+        return;
+    }
+    if (t == TG_RECT) {
+        var rx = n->rx;
+        bx = n->x; by = n->y; bw = n->w; bh = n->h;
+        if (n->filter != 0 && su_noshadow == 0) { shadow_rect(bx, by, bw, bh, rx); path_reset(); }
+        path_rect(bx, by, bw, bh, rx);
+    } else if (t == TG_CIRCLE) {
+        let r = n->r * n->sscale;
+        bx = n->cx - r; by = n->cy - r; bw = r * 2.0; bh = r * 2.0;
+        if (r <= 0.0) { return; }
+        path_ellipse(n->cx, n->cy, r, r);
+    } else if (t == TG_ELLIPSE) {
+        let rx = n->rx > 0.0 ? n->rx : n->r; let ry = n->r > 0.0 ? n->r : n->rx;
+        bx = n->cx - rx; by = n->cy - ry; bw = rx * 2.0; bh = ry * 2.0;
+        path_ellipse(n->cx, n->cy, rx, ry);
+    } else if (t == TG_LINE) {
+        path_move(n->x, n->y); path_line(n->x2, n->y2);
+        bx = fminf(n->x, n->x2); by = fminf(n->y, n->y2); bw = fabsf(n->x2 - n->x); bh = fabsf(n->y2 - n->y);
+    } else {
+        if (n->d == null) { return; }
+        if (n->fill == -400 && n->fill_ref != null) {
+            // a gradient on a path needs the bounding box in USER space: parse once with the identity transform to measure it
+            let saved = cur_m;
+            cur_m = mat_id();
+            path_from_d(n->d);
+            cur_m = saved;
+            if (pn > 0) {
+                var mnx = pp[0]; var mxx = pp[0]; var mny = pp[1]; var mxy = pp[1];
+                for (i in 1..pn) { mnx = fminf(mnx, pp[i * 2]); mxx = fmaxf(mxx, pp[i * 2]); mny = fminf(mny, pp[i * 2 + 1]); mxy = fmaxf(mxy, pp[i * 2 + 1]); }
+                bx = mnx; by = mny; bw = mxx - mnx; bh = mxy - mny;
+            }
+            path_reset();
+        }
+        path_from_d(n->d);
+        if (pn > 0 && !(n->fill == -400 && n->fill_ref != null)) {
+            var mnx = pp[0]; var mxx = pp[0]; var mny = pp[1]; var mxy = pp[1];
+            for (i in 1..pn) { mnx = fminf(mnx, pp[i * 2]); mxx = fmaxf(mxx, pp[i * 2]); mny = fminf(mny, pp[i * 2 + 1]); mxy = fmaxf(mxy, pp[i * 2 + 1]); }
+            bx = mnx; by = mny; bw = mxx - mnx; bh = mxy - mny;
+        }
+    }
+    pt_lighten = hover_adj;
+    pt_kind = PK_SOLID;
+    if (apply_fill_paint(st, n, bx, by, bw, bh)) {
+        fill_path();
+    }
+    let sc = resolve_color(st->stroke, st);
+    if (sc != C_NONE && sc >= 0 && st->sw > 0.0) {
+        pt_kind = PK_SOLID;
+        paint_solid(sc, st->sop);
+        pt_lighten = hover_adj;
+        let scale = fsqrt(fabsf(cur_m.a * cur_m.d - cur_m.b * cur_m.c));
+        sk_round_cap = st->cap; sk_round_join = st->join;
+        dash_n = st->dash_n; dash_arr[0] = st->d0 * scale; dash_arr[1] = st->d1 * scale; dash_arr[2] = st->d2 * scale; dash_arr[3] = st->d3 * scale;
+        dash_off = n->dashoff * scale;
+        if (dash_n == 1) { dash_n = 2; dash_arr[1] = dash_arr[0]; }
+        // the geometry must be rebuilt only if a fill consumed the buffer: fills do not modify it
+        stroke_path(st->sw * scale);
+        dash_n = 0;
+    }
+    pt_lighten = 0;
+}
+
+fn draw_text_node(n: *Node, st: *Style) {
+    if (n->text == null || st->fill == C_NONE) { return; }
+    let c = resolve_color(st->fill, st);
+    if (c < 0) { return; }
+    pt_kind = PK_SOLID;
+    paint_solid(c, st->fop);
+    var face = 0;
+    if (st->mono != 0) { face = 2; }
+    else if (st->weight >= 550) { face = 1; }
+    var y = n->y;
+    if (n->dy_em != 0) { y = y + n->dy * st->fsize; } else { y = y + n->dy; }
+    // dy=".35em" centres lowercase text on y; Inter's x-height sits around 0.55 em
+    text_draw(face, n->text, strlen(n->text), n->x, y, st->fsize, st->anchor, st->spacing, st->upper);
+}
+
+/// is the cached background valid for the current size and theme (so partial redraws are exact)?
+fn scene_bg_valid() -> bool {
+    if (gpu_on != 0) { return glr_valid != 0; }
+    let key = (gfx_w * 100003 + gfx_h) * 31 + th.bg * 7 + th.ac * 13 + th.ac2 * 17 + th.dark;
+    return bg_cache != null && bg_cache_n == gfx_w * gfx_h && bg_key == key + sc_bg_extra * 977;
+}
+
+/// draws the parsed scene (inside the rectangle x0,y0,x1,y1) into the framebuffer at the current time
+fn scene_draw_clip(x0: int, y0: int, x1: int, y1: int) {
+    sc_anim_live = 0; sc_live_n = 0; sc_live_full = 0; sc_bg_stale = 0;
+    cur_m = mat_id();
+    clip_x0 = su_max(0, x0); clip_y0 = su_max(0, y0); clip_x1 = su_min(gfx_w, x1); clip_y1 = su_min(gfx_h, y1);
+    g_alpha = 1.0;
+    var st = style_default();
+    st.fill = 0;
+    if (nn > 1) { draw_children(&nodes[sc_root], &st); }
+    clip_x0 = 0; clip_y0 = 0; clip_x1 = gfx_w; clip_y1 = gfx_h;
+}
+
+/// draws the whole scene
+fn scene_draw() { scene_draw_clip(0, 0, gfx_w, gfx_h); }

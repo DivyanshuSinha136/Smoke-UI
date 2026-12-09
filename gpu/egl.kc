@@ -1,0 +1,168 @@
+// gpu/egl.kc -- Linux: an OpenGL context for the X11 window through EGL, loaded at run time (no C, no link-time libGL).
+//
+// kcs 2.7 can link a program dynamically: the only imports are dlopen / dlsym from libdl.so.2.  Everything else is found at
+// run time -- libEGL.so.1 (Mesa, NVIDIA, ...) is opened with dlopen, its entry points with dlsym and every OpenGL function through
+// eglGetProcAddress.  A machine without libEGL, without a GPU driver or without OpenGL 3.3 simply fails here and Smoke UI keeps
+// its software rasterizer and the MIT-SHM presenter.
+//
+// The X11 window is created by app/x11.kc over the plain wire protocol; EGL opens its own connection to the same server and
+// renders into that window (an X window can be drawn to by any client).  The window's visual has to match an EGL config, which
+// is why the configs are searched by EGL_NATIVE_VISUAL_ID.
+//
+// Build with -DSMOKE_UI_NO_GL for a fully static executable without any of this (the GPU path is then compiled out).
+
+#ifdef __WINDOWS__
+#else
+#ifndef SMOKE_UI_NO_GL
+
+extern fn dlopen(path: *u8, flags: int) -> *u8 from "libdl.so.2";
+extern fn dlsym(h: *u8, name: *u8) -> *u8 from "libdl.so.2";
+
+var egl_lib: *u8;
+var egl_dpy: int; var egl_cfg: int; var egl_ctx: int; var egl_surf: int;
+var egl_es: int;
+var egl_fail_why: *u8;
+
+var egl_GetProcAddress: fn(*u8) -> int;
+var egl_GetDisplay: fn(int) -> int;
+var egl_GetPlatformDisplay: fn(int, int, *u8) -> int;
+var egl_Initialize: fn(int, *u8, *u8) -> u32;
+var egl_Terminate: fn(int) -> u32;
+var egl_BindAPI: fn(int) -> u32;
+var egl_GetConfigs: fn(int, *u8, int, *u8) -> u32;
+var egl_GetConfigAttrib: fn(int, int, int, *u8) -> u32;
+var egl_CreateWindowSurface: fn(int, int, int, *u8) -> int;
+var egl_CreateContext: fn(int, int, int, *u8) -> int;
+var egl_MakeCurrent: fn(int, int, int, int) -> u32;
+var egl_SwapBuffers: fn(int, int) -> u32;
+var egl_SwapInterval: fn(int, int) -> u32;
+var egl_DestroySurface: fn(int, int) -> u32;
+var egl_DestroyContext: fn(int, int) -> u32;
+var egl_GetError: fn() -> u32;
+
+fn egl_sym(name: *u8) -> int { return dlsym(egl_lib, name) as int; }
+
+fn egl_why(s: *u8) -> bool { egl_fail_why = s; glr_err = s; return false; }
+
+fn egl_load_api() -> bool {
+    egl_lib = dlopen("libEGL.so.1", 2);
+    if (egl_lib == null) { egl_lib = dlopen("libEGL.so", 2); }
+    if (egl_lib == null) { return egl_why("libEGL not found (no OpenGL driver installed)"); }
+    egl_GetProcAddress = egl_sym("eglGetProcAddress") as fn(*u8) -> int;
+    egl_GetDisplay = egl_sym("eglGetDisplay") as fn(int) -> int;
+    egl_GetPlatformDisplay = egl_sym("eglGetPlatformDisplay") as fn(int, int, *u8) -> int;
+    egl_Initialize = egl_sym("eglInitialize") as fn(int, *u8, *u8) -> u32;
+    egl_Terminate = egl_sym("eglTerminate") as fn(int) -> u32;
+    egl_BindAPI = egl_sym("eglBindAPI") as fn(int) -> u32;
+    egl_GetConfigs = egl_sym("eglGetConfigs") as fn(int, *u8, int, *u8) -> u32;
+    egl_GetConfigAttrib = egl_sym("eglGetConfigAttrib") as fn(int, int, int, *u8) -> u32;
+    egl_CreateWindowSurface = egl_sym("eglCreateWindowSurface") as fn(int, int, int, *u8) -> int;
+    egl_CreateContext = egl_sym("eglCreateContext") as fn(int, int, int, *u8) -> int;
+    egl_MakeCurrent = egl_sym("eglMakeCurrent") as fn(int, int, int, int) -> u32;
+    egl_SwapBuffers = egl_sym("eglSwapBuffers") as fn(int, int) -> u32;
+    egl_SwapInterval = egl_sym("eglSwapInterval") as fn(int, int) -> u32;
+    egl_DestroySurface = egl_sym("eglDestroySurface") as fn(int, int) -> u32;
+    egl_DestroyContext = egl_sym("eglDestroyContext") as fn(int, int) -> u32;
+    egl_GetError = egl_sym("eglGetError") as fn() -> u32;
+    if (egl_GetProcAddress == null || egl_GetDisplay == null || egl_Initialize == null || egl_BindAPI == null || egl_GetConfigs == null
+        || egl_GetConfigAttrib == null || egl_CreateWindowSurface == null || egl_CreateContext == null || egl_MakeCurrent == null
+        || egl_SwapBuffers == null) { return egl_why("libEGL is incomplete"); }
+    return true;
+}
+
+fn egl_attr(cfg: int, attr: int) -> int {
+    var v: u32[2];
+    v[0] = 0;
+    if (egl_GetConfigAttrib(egl_dpy, cfg, attr, &v[0] as *u8) == 0) { return 0; }
+    return v[0] as int;
+}
+
+/// first config that can draw into the X window's visual and supports the API (renderable bit 8 = OpenGL, 0x40 = OpenGL ES 3)
+fn egl_pick_config(visual: int, bit: int) -> int {
+    var nc: u32[2];
+    if (egl_GetConfigs(egl_dpy, null, 0, &nc[0] as *u8) == 0 || nc[0] == 0) { return 0; }
+    let n = nc[0] as int;
+    let list = alloc(n * 8 + 8) as *int;
+    egl_GetConfigs(egl_dpy, list as *u8, n, &nc[0] as *u8);
+    var best = 0;
+    var best_any = 0;
+    for (i in 0..n) {
+        let c = list[i];
+        if ((egl_attr(c, 0x3033) & 4) == 0) { continue; }              // EGL_SURFACE_TYPE has WINDOW_BIT
+        if ((egl_attr(c, 0x3040) & bit) == 0) { continue; }            // EGL_RENDERABLE_TYPE
+        if (egl_attr(c, 0x3024) < 8 || egl_attr(c, 0x3023) < 8 || egl_attr(c, 0x3022) < 8) { continue; }    // 8 bits per colour channel
+        if (best_any == 0) { best_any = c; }
+        if (egl_attr(c, 0x302E) == visual && egl_attr(c, 0x3031) == 0) {          // EGL_NATIVE_VISUAL_ID, no multisampled window config
+            if (g_transparent != 0 && x_argb != 0 && egl_attr(c, 0x3021) == 0) { continue; }    // a translucent window needs destination alpha
+            best = c; break;
+        }
+    }
+    free(list as *u8);
+    return best;
+}
+
+fn be_gl_open(w: int, h: int) -> bool {
+    if (!egl_load_api()) { return false; }
+    // the display: the X11 platform (EGL_PLATFORM_X11_KHR = 0x31D5) with the default display, else the legacy call
+    egl_dpy = 0;
+    if (egl_GetPlatformDisplay != null) { egl_dpy = egl_GetPlatformDisplay(0x31D5, 0, null); }
+    if (egl_dpy == 0) { egl_dpy = egl_GetDisplay(0); }
+    if (egl_dpy == 0) { return egl_why("no EGL display"); }
+    var ver: u32[4];
+    if (egl_Initialize(egl_dpy, &ver[0] as *u8, &ver[1] as *u8) == 0) { return egl_why("eglInitialize failed (no usable GPU driver)"); }
+    egl_ctx = 0; egl_es = 0;
+    // desktop OpenGL 3.3 core first, then OpenGL ES 3.0
+    for (pass in 0..2) {
+        let api = pass == 0 ? 0x30A2 : 0x30A0;                          // EGL_OPENGL_API / EGL_OPENGL_ES_API
+        if (egl_BindAPI(api) == 0) { continue; }
+        egl_cfg = egl_pick_config(x_visual, pass == 0 ? 8 : 0x40);
+        if (egl_cfg == 0) { continue; }
+        var at: int[12];
+        if (pass == 0) {
+            at[0] = 0x3098; at[1] = 3; at[2] = 0x30FB; at[3] = 3; at[4] = 0x30FD; at[5] = 1; at[6] = 0x3038;     // 3.3, core profile
+        } else {
+            at[0] = 0x3098; at[1] = 3; at[2] = 0x3038;                                                           // ES 3
+        }
+        // EGL attribute lists are 32-bit integers: pack them
+        var at32: u32[12];
+        for (i in 0..12) { at32[i] = at[i] as u32; }
+        egl_ctx = egl_CreateContext(egl_dpy, egl_cfg, 0, &at32[0] as *u8);
+        if (egl_ctx != 0) { egl_es = pass; break; }
+    }
+    if (egl_ctx == 0) { return egl_why("no OpenGL 3.3 / OpenGL ES 3.0 context for this window"); }
+    egl_surf = egl_CreateWindowSurface(egl_dpy, egl_cfg, x_win, null);
+    if (egl_surf == 0) { return egl_why("cannot create an EGL surface for the X11 window"); }
+    if (egl_MakeCurrent(egl_dpy, egl_surf, egl_surf, egl_ctx) == 0) { return egl_why("eglMakeCurrent failed"); }
+    var vs = 1;
+    let ev = su_getenv("SMOKE_UI_VSYNC");
+    if (ev != null && ev[0] == '0') { vs = 0; }
+    if (egl_SwapInterval != null) { egl_SwapInterval(egl_dpy, vs); }
+    if (!gl_load(egl_GetProcAddress)) { return egl_why("OpenGL entry points missing"); }
+    return true;
+}
+
+fn be_gl_is_es() -> int { return egl_es; }
+
+/// presents the frame the renderer resolved into the window's back buffer; false when the context is gone
+fn be_gl_swap() -> bool {
+    if (egl_dpy == 0 || egl_surf == 0) { return false; }
+    return egl_SwapBuffers(egl_dpy, egl_surf) != 0;
+}
+
+fn be_gl_close() {
+    if (egl_dpy != 0) {
+        egl_MakeCurrent(egl_dpy, 0, 0, 0);
+        if (egl_surf != 0) { egl_DestroySurface(egl_dpy, egl_surf); }
+        if (egl_ctx != 0) { egl_DestroyContext(egl_dpy, egl_ctx); }
+        egl_Terminate(egl_dpy);
+    }
+    egl_dpy = 0; egl_surf = 0; egl_ctx = 0;
+}
+
+#else
+fn be_gl_open(w: int, h: int) -> bool { glr_err = "built without OpenGL (SMOKE_UI_NO_GL)"; return false; }
+fn be_gl_is_es() -> int { return 0; }
+fn be_gl_swap() -> bool { return false; }
+fn be_gl_close() { }
+#endif
+#endif

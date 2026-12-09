@@ -1,0 +1,101 @@
+import "../smoke_ui.kc";
+import "check.kc";
+
+fn load(s: *u8) -> *u8 {
+    let n = strlen(s);
+    let b = alloc(n + 1) as *u8;
+    memcpy(b, s, n); b[n] = 0;
+    svg_parse(b, n);
+    return b;
+}
+
+fn find_tag(tag: int, nth: int) -> int {
+    var k = 0;
+    for (i in 0..nn) { if (nodes[i].tag == tag) { if (k == nth) { return i; } k++; } }
+    return 0;
+}
+
+fn main() -> int {
+    theme_set(THEME_SMOKE);
+    gfx_init(200, 100);
+    // structure and attributes
+    load("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 100\"><g id=\"a\" class=\"f-ac s-bd bg dis\"><rect x=\"1\" y=\"2\" width=\"30\" height=\"40\" rx=\"5\"/><text x=\"4\" y=\"9\">A &amp; B &#233;</text></g></svg>");
+    check(nn >= 5, "node count");
+    var g = -1; var rect = -1; var txt = -1;
+    for (i in 0..nn) { if (nodes[i].tag == TG_G && nodes[i].id != null) { g = i; } if (nodes[i].tag == TG_RECT) { rect = i; } if (nodes[i].tag == TG_TEXT) { txt = i; } }
+    check(g >= 0 && rect >= 0 && txt >= 0, "tags found");
+    check_eq(nodes[g].ftok, 7, "class f-ac -> accent token");
+    check_eq(nodes[g].stok, 4, "class s-bd -> border token");
+    check((nodes[g].flags & NF_BG) != 0 && (nodes[g].flags & NF_DIS) != 0, "bg / dis classes");
+    check_eq(int(nodes[rect].w), 30, "rect width");
+    check_eq(int(nodes[rect].rx), 5, "rect rx");
+    check_str(nodes[txt].text, "A & B \xC3\xA9", "entities decoded");
+    check_eq(int(sc_w), 200, "viewBox width");
+    // style and presentation attributes
+    load("<svg><rect fill=\"#ff0000\" style=\"stroke:#00ff00;stroke-width:3;transform:translateX(5px)\" opacity=\".5\"/><circle style=\"transform:scale(0.5)\" r=\"10\"/></svg>");
+    let r0 = find_tag(TG_RECT, 0); let c0 = find_tag(TG_CIRCLE, 0);
+    check_eq(nodes[r0].fill, 0xff0000, "fill attr");
+    check_eq(nodes[r0].stroke, 0x00ff00, "style stroke");
+    check_eq(int(nodes[r0].sw), 3, "style stroke-width");
+    check_eq(int(nodes[r0].tx), 5, "translateX");
+    check(nodes[r0].opacity > 0.49 && nodes[r0].opacity < 0.51, "opacity");
+    check(nodes[c0].sscale > 0.49 && nodes[c0].sscale < 0.51, "style scale");
+    // transform attribute is a real SVG transform
+    load("<svg><g transform=\"translate(10 20) rotate(90)\"/></svg>");
+    let g0 = find_tag(TG_G, 1);
+    check(nodes[g0].has_tf != 0 && int(nodes[g0].tf.e) == 10 && int(nodes[g0].tf.f) == 20, "transform attr");
+    check(fabsf(nodes[g0].tf.a) < 0.001 && fabsf(nodes[g0].tf.b - 1.0) < 0.001, "rotate(90)");
+
+    // drawing: a filled rect uses the theme token; the clip rect cuts it
+    gfx_clear(0);
+    load("<svg><defs><clipPath id=\"c1\"><rect x=\"0\" y=\"0\" width=\"20\" height=\"20\"/></clipPath></defs><g clip-path=\"url(#c1)\"><rect x=\"0\" y=\"0\" width=\"60\" height=\"60\" class=\"f-ac\"/></g></svg>");
+    sc_time = 0.0; scene_draw();
+    check_eq(px(10, 10), th.ac, "token fill");
+    check_eq(px(40, 40), 0, "clipped");
+    // currentColor via t-xx
+    gfx_clear(0);
+    load("<svg><g class=\"t-ok\"><rect x=\"0\" y=\"0\" width=\"10\" height=\"10\" fill=\"currentColor\"/></g></svg>");
+    scene_draw();
+    check_eq(px(5, 5), th.ok, "currentColor");
+    // nested svg with a viewBox scales and clips
+    gfx_clear(0);
+    load("<svg><svg x=\"10\" y=\"10\" width=\"20\" height=\"20\" viewBox=\"0 0 10 10\"><rect x=\"0\" y=\"0\" width=\"100\" height=\"100\" fill=\"#fff\"/></svg></svg>");
+    scene_draw();
+    check_eq(px(20, 20), 0xffffff, "nested svg inside");
+    check_eq(px(40, 40), 0, "nested svg clipped");
+
+    // SMIL: animate width 10 -> 110 over 1s, frozen; evaluated on the clock
+    load("<svg><rect x=\"0\" y=\"0\" height=\"10\" width=\"10\" fill=\"#fff\"><animate attributeName=\"width\" from=\"10\" to=\"110\" dur=\"1s\" begin=\"0.5s\" fill=\"freeze\"/></rect></svg>");
+    gfx_clear(0); sc_time = 0.2; scene_draw();
+    check_eq(px(20, 5), 0, "before begin: base width");
+    gfx_clear(0); sc_time = 1.0; scene_draw();
+    check(px(40, 5) == 0xffffff && px(80, 5) == 0, "half way: about 60 wide");
+    gfx_clear(0); sc_time = 9.0; scene_draw();
+    check_eq(px(100, 5), 0xffffff, "frozen at the end value");
+    // not frozen: back to the base value
+    load("<svg><rect x=\"0\" y=\"0\" height=\"10\" width=\"10\" fill=\"#fff\"><animate attributeName=\"width\" from=\"10\" to=\"110\" dur=\"1s\" begin=\"0s\"/></rect></svg>");
+    gfx_clear(0); sc_time = 5.0; scene_draw();
+    check_eq(px(50, 5), 0, "not frozen: base value again");
+    // repeating animation reports itself live
+    load("<svg><rect x=\"0\" y=\"0\" width=\"10\" height=\"10\" fill=\"#fff\"><animate attributeName=\"opacity\" values=\"1;0;1\" dur=\"2s\" repeatCount=\"indefinite\"/></rect></svg>");
+    gfx_clear(0); sc_time = 1.0; scene_draw();
+    check_eq(px(5, 5), 0, "opacity animated to 0 at the middle of the cycle");
+    check_eq(sc_anim_live, 1, "indefinite animation keeps the scene live");
+    sc_time = 2.0; gfx_clear(0); scene_draw();
+    check_eq(px(5, 5), 0xffffff, "cycle restarts");
+    // animateTransform translate
+    load("<svg><rect x=\"0\" y=\"0\" width=\"10\" height=\"10\" fill=\"#fff\"><animateTransform attributeName=\"transform\" type=\"translate\" from=\"0 0\" to=\"50 0\" dur=\"1s\" begin=\"0s\" fill=\"freeze\"/></rect></svg>");
+    gfx_clear(0); sc_time = 2.0; scene_draw();
+    check_eq(px(55, 5), 0xffffff, "animateTransform moved the rect");
+    check_eq(px(5, 5), 0, "and left the origin");
+    // keyTimes: a discrete jump (caret blink)
+    load("<svg><rect x=\"0\" y=\"0\" width=\"10\" height=\"10\" fill=\"#fff\"><animate attributeName=\"opacity\" values=\"1;1;0;0\" keyTimes=\"0;.5;.5;1\" dur=\"1s\" repeatCount=\"indefinite\"/></rect></svg>");
+    gfx_clear(0); sc_time = 0.25; scene_draw(); check_eq(px(5, 5), 0xffffff, "blink on");
+    gfx_clear(0); sc_time = 0.75; scene_draw(); check_eq(px(5, 5), 0, "blink off");
+    // gradients with stops
+    load("<svg><defs><linearGradient id=\"g\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"0\"><stop offset=\"0\" stop-color=\"#000000\"/><stop offset=\"1\" stop-color=\"#ffffff\"/></linearGradient></defs><rect x=\"0\" y=\"0\" width=\"100\" height=\"10\" fill=\"url(#g)\"/></svg>");
+    gfx_clear(0); scene_draw();
+    check(px(10, 5) < px(90, 5), "svg gradient");
+    if (t_fail == 0) { printf("svg: %d checks passed\n", t_n); }
+    return t_done();
+}

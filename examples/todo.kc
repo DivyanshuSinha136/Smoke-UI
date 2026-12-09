@@ -1,0 +1,65 @@
+// examples/todo.kc -- a to-do list: dynamic widgets (add / remove at run time), checkboxes, a scroll area.
+import "smoke_ui.kc";
+
+var list: int;          // the container the rows live in
+var entry: int;
+var summary: int;
+var total: int;
+var done: int;
+
+fn refresh() {
+    ui_set_text(summary, sprintf("%d of %d done", done, total));
+}
+
+fn on_toggle(w: int) {
+    if (ui_checked(w)) { done++; } else { done--; }
+    refresh();
+}
+
+fn on_delete(w: int) {
+    let row = ui_parent(w);
+    let chk = ui_first_child(row);
+    total--;
+    if (ui_checked(chk)) { done--; }
+    ui_remove(row);
+    refresh();
+}
+
+fn add_row(text: *u8) {
+    ui_begin(list);                                  // build inside the list container
+        let row = ui_hstack(8);
+            ui_enter(row, EN_RISE, 0);
+            let c = ui_checkbox(text, false); ui_grow(c, 1); ui_on_change(c, on_toggle);
+            let d = ui_icon_button("trash"); ui_tone(d, TONE_DANGER); ui_on_click(d, on_delete);
+        ui_end();
+    ui_end();
+    total++;
+    refresh();
+}
+
+fn on_add(w: int) {
+    if (strlen(ui_text(entry)) == 0) { ui_toast("Type something first", TONE_WARN, 1800); ui_play(entry, PL_SHAKE); return; }
+    add_row(ui_text(entry));
+    ui_set_text(entry, "");
+    ui_widget(entry)->caret = 0;
+}
+
+fn main() -> int {
+    ui_init("To-do", 460, 560);
+    ui_vstack(14); ui_grow(ui_last(), 1);
+        ui_hstack(10); ui_icon("check-square", 26); ui_tone(ui_last(), TONE_ACCENT); ui_title("Today"); ui_spacer(); summary = ui_caption("0 of 0 done"); ui_end();
+        ui_hstack(8);
+            entry = ui_input("What needs doing?"); ui_on_click(entry, on_add);      // Enter submits
+            let add = ui_button_icon("Add", "plus"); ui_on_click(add, on_add);
+        ui_end();
+        ui_card(); ui_grow(ui_last(), 1);
+            ui_scroll(); list = ui_last();
+            ui_end();
+        ui_end();
+    ui_end();
+    add_row("Write the Smoke UI docs");
+    add_row("Ship version 1.0");
+    add_row("Take a break");
+    ui_run();
+    return 0;
+}

@@ -1,0 +1,93 @@
+// core/text.kc -- text measuring and wrapping.
+// SVG has no layout engine, so Smoke UI measures text itself with Arial-class advance widths (1/1000 em)
+// for ASCII; any non-ASCII code point counts as one em. Real fonts (Inter, Segoe UI, Roboto...) differ by a
+// couple of percent, which is why text is always anchored (start / middle / end) rather than positioned
+// from its measured width.
+
+/// width in px of the first n bytes of s (UTF-8). bold selects the semibold face. Advances are the real glyph
+/// advances of the embedded Inter outlines, so layout and drawing agree exactly.
+fn text_width_n(s: *u8, n: int, size: int, bold: bool) -> int {
+    return font_width(bold ? 1 : 0, s, n, size);
+}
+
+fn text_width(s: *u8, size: int, bold: bool) -> int {
+    if (s == null) { return 0; }
+    return text_width_n(s, strlen(s), size, bold);
+}
+
+fn text_width_mono(s: *u8, size: int) -> int {
+    if (s == null) { return 0; }
+    return font_width(2, s, strlen(s), size);
+}
+
+/// Break s into lines no wider than maxw (at spaces; '\n' always breaks; a word wider than the line is cut).
+/// Fills starts[i] / lens[i] (byte offsets) for at most maxlines lines; returns the number of lines (>= 1).
+fn text_wrap(s: *u8, size: int, bold: bool, maxw: int, starts: *int, lens: *int, maxlines: int) -> int {
+    if (s == null || s[0] == 0) { starts[0] = 0; lens[0] = 0; return 1; }
+    let n = strlen(s);
+    var nl = 0;
+    var ls = 0;           // start of the current line
+    var lastsp = -1;      // last space seen on this line
+    var i = 0;
+    while (i < n) {
+        let c = s[i] as int;
+        if (c == 10) {
+            if (nl < maxlines) { starts[nl] = ls; lens[nl] = i - ls; nl++; }
+            ls = i + 1; lastsp = -1; i++;
+            continue;
+        }
+        if (c == 32) { lastsp = i; }
+        if (maxw > 0 && text_width_n(s + ls, i - ls + 1, size, bold) > maxw && i > ls) {
+            if (lastsp > ls) {
+                if (nl < maxlines) { starts[nl] = ls; lens[nl] = lastsp - ls; nl++; }
+                ls = lastsp + 1; lastsp = -1;
+                i = ls;
+                continue;
+            }
+            // no space to break at: cut the word (not inside a UTF-8 sequence)
+            var cut = i;
+            while (cut > ls + 1 && (s[cut] as int) >= 128 && (s[cut] as int) < 192) { cut--; }
+            if (nl < maxlines) { starts[nl] = ls; lens[nl] = cut - ls; nl++; }
+            ls = cut; lastsp = -1;
+            i = cut + 1;
+            continue;
+        }
+        i++;
+    }
+    if (nl < maxlines) { starts[nl] = ls; lens[nl] = n - ls; nl++; }
+    if (nl == 0) { starts[0] = 0; lens[0] = 0; nl = 1; }
+    return nl;
+}
+
+/// how many bytes of s fit in maxw (for the caret and click-to-position)
+fn text_fit(s: *u8, size: int, bold: bool, maxw: int) -> int {
+    let n = strlen(s);
+    var i = 0;
+    while (i < n) {
+        if (text_width_n(s, i + 1, size, bold) > maxw) { return i; }
+        i++;
+    }
+    return n;
+}
+
+/// the byte offset in s whose left edge is nearest to x px
+fn text_hit(s: *u8, size: int, bold: bool, x: int) -> int {
+    let n = strlen(s);
+    var prev_w = 0;                 // width at the previous code point boundary
+    var prev_i = 0;                 // ... and its byte offset
+    var i = 0;
+    while (i <= n) {
+        // only at code point boundaries
+        if (i == n || !((s[i] as int) >= 128 && (s[i] as int) < 192)) {
+            let w = text_width_n(s, i, size, bold);
+            if (w >= x) {
+                if (i > 0 && x - prev_w < w - x) { return prev_i; }
+                return i;
+            }
+            prev_w = w;
+            prev_i = i;
+        }
+        i++;
+    }
+    return n;
+}

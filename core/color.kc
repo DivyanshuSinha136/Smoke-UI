@@ -1,0 +1,55 @@
+// core/color.kc -- colours are plain ints, 0xRRGGBB.
+
+fn col_r(c: int) -> int { return (c >> 16) & 255; }
+fn col_g(c: int) -> int { return (c >> 8) & 255; }
+fn col_b(c: int) -> int { return c & 255; }
+fn col_rgb(r: int, g: int, b: int) -> int { return ((r & 255) << 16) | ((g & 255) << 8) | (b & 255); }
+
+/// linear mix: t in permille (0 = a, 1000 = b)
+fn col_mix(a: int, b: int, t: int) -> int {
+    let r = (col_r(a) * (1000 - t) + col_r(b) * t) / 1000;
+    let g = (col_g(a) * (1000 - t) + col_g(b) * t) / 1000;
+    let bl = (col_b(a) * (1000 - t) + col_b(b) * t) / 1000;
+    return col_rgb(r, g, bl);
+}
+
+fn col_lighten(c: int, t: int) -> int { return col_mix(c, 0xffffff, t); }
+fn col_darken(c: int, t: int) -> int { return col_mix(c, 0x000000, t); }
+
+/// relative luminance in permille (rough: Rec. 601 weights)
+fn col_luma(c: int) -> int { return (col_r(c) * 299 + col_g(c) * 587 + col_b(c) * 114) / 255; }
+
+/// black or white, whichever reads better on c
+fn col_on(c: int) -> int { return col_luma(c) > 560 ? 0x14110f : 0xffffff; }
+
+fn su_hexval(ch: int) -> int {
+    if (ch >= '0' && ch <= '9') { return ch - '0'; }
+    if (ch >= 'a' && ch <= 'f') { return ch - 'a' + 10; }
+    if (ch >= 'A' && ch <= 'F') { return ch - 'A' + 10; }
+    return -1;
+}
+
+/// "#rgb", "#rrggbb" or "rrggbb" -> colour; -1 when it is not a colour
+fn col_parse(s: *u8) -> int {
+    if (s == null) { return -1; }
+    var i = 0;
+    if (s[0] == '#') { i = 1; }
+    var n = 0;
+    while (s[i + n] != 0) { n++; }
+    if (n != 3 && n != 6) { return -1; }
+    var v = 0;
+    if (n == 3) {
+        for (k in 0..3) {
+            let h = su_hexval(s[i + k] as int);
+            if (h < 0) { return -1; }
+            v = (v << 8) | (h * 17);
+        }
+        return v;
+    }
+    for (k in 0..6) {
+        let h = su_hexval(s[i + k] as int);
+        if (h < 0) { return -1; }
+        v = (v << 4) | h;
+    }
+    return v;
+}

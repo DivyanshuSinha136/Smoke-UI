@@ -1,0 +1,525 @@
+// gpu/glr.kc -- Smoke UI's OpenGL renderer: the GPU twin of the software rasterizer.
+//
+// The scene walker (core/svgdoc.kc) is the same for both.  Where the CPU engine fills pixels, this file sends the same
+// primitives to the GPU:
+//
+//   fill_path()          stencil-then-cover: every contour becomes a triangle fan that increments / decrements the stencil
+//                        buffer (non-zero winding rule), then one quad covers the bounding box where the stencil is set.
+//                        Strokes, text and icons are already polygons by the time they get here.
+//   rrect fast paths     one quad, the rounded rectangle's signed distance field is evaluated per pixel (exact anti-aliasing)
+//   drop shadows         one quad with the same falloff the CPU uses
+//   anti-aliasing        a multisampled framebuffer object (up to 8x, SMOKE_UI_MSAA overrides), resolved into the window
+//   gradients, hover     evaluated in the fragment shader (up to 8 stops, linear and radial)
+//
+// Everything is plain KingCobra: the OpenGL entry points come from gpu/glapi.kc and the context from gpu/egl.kc (Linux) or
+// gpu/wgl.kc (Windows).  If anything fails -- no libEGL, no driver, OpenGL older than 3.3, a software-only renderer,
+// a failing self-test -- `glr_init` returns false and the CPU rasterizer keeps drawing.
+
+import "glapi.kc";
+import "shader_src.kc";
+
+var gpu_on: int;                    // 1 while the GPU renderer draws (the CPU framebuffer then only receives read-backs)
+var glr_es: int;                    // the context is OpenGL ES 3.0 (otherwise desktop OpenGL 3.3+)
+var glr_prog: int;
+var glr_uloc: int;
+var glr_vao: u32[2];
+var glr_vbo: u32[2];
+var glr_fbo: u32[2];                // multisampled framebuffer object
+var glr_rb: u32[4];                 // [0] colour  [1] depth-stencil (multisampled)  [2] resolve target colour (for read-backs)
+var glr_rfbo: u32[2];               // single-sample object used to read the frame back
+var glr_samples: int;
+var glr_w: int; var glr_h: int;
+var glr_valid: int;                 // the multisampled framebuffer holds the last complete frame
+var glr_uf: f32[64];                // the uniform block u[16] (16 x vec4)
+var glr_stage: *f32;                // vertex staging buffer
+var glr_stage_cap: int;
+var glr_scx0: int = -1; var glr_scy0: int; var glr_scx1: int; var glr_scy1: int;      // scissor last sent to the GPU
+var glr_renderer: *u8;              // GL_RENDERER
+var glr_version: *u8;               // GL_VERSION
+var glr_soft: int;                  // the "GPU" is a software renderer (llvmpipe, GDI Generic, ...)
+var glr_err: *u8;                   // why the GPU path is not in use (diagnostics)
+var glr_draws: int;                 // draw calls of the last frame
+var glr_frame_draws: int;
+var glr_pending: int;               // something was drawn since the last present
+
+fn glr_fail(why: *u8) -> bool { glr_err = why; return false; }
+
+fn glr_has(hay: *u8, needle: *u8) -> bool {
+    if (hay == null) { return false; }
+    let nl = strlen(needle);
+    var i = 0;
+    while (hay[i] != 0) {
+        var j = 0;
+        while (j < nl && hay[i + j] == needle[j]) { j++; }
+        if (j == nl) { return true; }
+        i++;
+    }
+    return false;
+}
+
+fn glr_is_software(name: *u8) -> bool {
+    return glr_has(name, "llvmpipe") || glr_has(name, "softpipe") || glr_has(name, "swrast") || glr_has(name, "Software Rasterizer")
+        || glr_has(name, "SWR") || glr_has(name, "GDI Generic") || glr_has(name, "Microsoft Basic") || glr_has(name, "lavapipe")
+        || glr_has(name, "Software");
+}
+
+fn glr_compile(kind: int, body: *u8) -> int {
+    let sh = gl_CreateShader(kind) as int;
+    if (sh == 0) { return 0; }
+    let head = glr_es != 0 ? "#version 300 es\nprecision highp float;\nprecision highp int;\n" : "#version 330 core\n";
+    var srcs: int[2];
+    srcs[0] = head as int; srcs[1] = body as int;
+    gl_ShaderSource(sh, 2, &srcs[0] as *u8, null);
+    gl_CompileShader(sh);
+    var ok: u32[2];
+    gl_GetShaderiv(sh, GL_COMPILE_STATUS, &ok[0] as *u8);
+    if (ok[0] == 0) {
+        var log: u8[1024];
+        gl_GetShaderInfoLog(sh, 1000, null, &log[0]);
+        if (su_getenv("SMOKE_UI_GPU_DEBUG") != null) { println(f"smoke_ui: shader error: {&log[0]}"); }
+        gl_DeleteShader(sh);
+        return 0;
+    }
+    return sh;
+}
+
+fn glr_build_program() -> bool {
+    let vs = glr_compile(GL_VERTEX_SHADER, glsl_vert_body);
+    let fs = glr_compile(GL_FRAGMENT_SHADER, glsl_frag_body);
+    if (vs == 0 || fs == 0) { return false; }
+    let p = gl_CreateProgram() as int;
+    gl_AttachShader(p, vs);
+    gl_AttachShader(p, fs);
+    gl_BindAttribLocation(p, 0, "a_pos");
+    gl_LinkProgram(p);
+    gl_DeleteShader(vs);
+    gl_DeleteShader(fs);
+    var ok: u32[2];
+    gl_GetProgramiv(p, GL_LINK_STATUS, &ok[0] as *u8);
+    if (ok[0] == 0) { gl_DeleteProgram(p); return false; }
+    glr_prog = p;
+    glr_uloc = gl_GetUniformLocation(p, "u");
+    return glr_uloc >= 0;
+}
+
+/// (re)creates the multisampled framebuffer object for a window size
+fn glr_make_fbo(w: int, h: int) -> bool {
+    if (glr_fbo[0] != 0) {
+        gl_DeleteFramebuffers(1, &glr_fbo[0] as *u8);
+        gl_DeleteRenderbuffers(2, &glr_rb[0] as *u8);
+        glr_fbo[0] = 0;
+    }
+    if (glr_rfbo[0] != 0) {
+        gl_DeleteFramebuffers(1, &glr_rfbo[0] as *u8);
+        gl_DeleteRenderbuffers(1, &glr_rb[2] as *u8);
+        glr_rfbo[0] = 0;
+    }
+    gl_GenFramebuffers(1, &glr_fbo[0] as *u8);
+    gl_GenRenderbuffers(2, &glr_rb[0] as *u8);
+    gl_BindRenderbuffer(GL_RENDERBUFFER, glr_rb[0] as int);
+    gl_RenderbufferStorageMultisample(GL_RENDERBUFFER, glr_samples, GL_RGBA8, w, h);
+    gl_BindRenderbuffer(GL_RENDERBUFFER, glr_rb[1] as int);
+    gl_RenderbufferStorageMultisample(GL_RENDERBUFFER, glr_samples, GL_DEPTH24_STENCIL8, w, h);
+    gl_BindFramebuffer(GL_FRAMEBUFFER, glr_fbo[0] as int);
+    gl_FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, glr_rb[0] as int);
+    gl_FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, glr_rb[1] as int);
+    let st = gl_CheckFramebufferStatus(GL_FRAMEBUFFER) as int;
+    glr_w = w; glr_h = h; glr_valid = 0; glr_scx0 = -1;
+    return st == GL_FRAMEBUFFER_COMPLETE;
+}
+
+fn glr_stage_need(nf: int) {
+    if (nf <= glr_stage_cap) { return; }
+    var c = glr_stage_cap == 0 ? 16384 : glr_stage_cap;
+    while (c < nf) { c = c * 2; }
+    if (glr_stage != null) { free(glr_stage); }
+    glr_stage = alloc(c * 4) as *f32;
+    glr_stage_cap = c;
+}
+
+// ------------------------------------------------------------------ uniforms
+
+fn glr_u4(i: int, a: float, b: float, c: float, d: float) {
+    glr_uf[i * 4] = a; glr_uf[i * 4 + 1] = b; glr_uf[i * 4 + 2] = c; glr_uf[i * 4 + 3] = d;
+}
+
+/// the paint half of the uniform block from the current paint state (pt_*, gr_*, g_alpha)
+fn glr_set_paint(mode: int) {
+    glr_u4(0, float(glr_w), float(glr_h), float(mode), float(pt_kind));
+    let c = pt_color;
+    glr_u4(1, float(col_r(c)) / 255.0, float(col_g(c)) / 255.0, float(col_b(c)) / 255.0, g_alpha * pt_alpha);
+    glr_u4(2, float(pt_lighten) / 1000.0, float(gr_n), 0.0, 0.0);
+    if (pt_kind == PK_LINEAR) { glr_u4(3, gr_x1, gr_y1, gr_x2, gr_y2); }
+    else { glr_u4(3, gr_x1, gr_y1, gr_r, 0.0); }
+    if (pt_kind != PK_SOLID) {
+        for (i in 0..8) {
+            let k = i < gr_n ? i : gr_n - 1;
+            glr_uf[16 + i] = gr_off[k];
+            let gc = gr_col[k];
+            glr_u4(6 + i, float(col_r(gc)) / 255.0, float(col_g(gc)) / 255.0, float(col_b(gc)) / 255.0, gr_op[k]);
+        }
+    }
+}
+
+fn glr_upload_u() { gl_Uniform4fv(glr_uloc, 16, &glr_uf[0] as *u8); }
+
+/// applies the clip rectangle as the GL scissor box (device pixels, y down -> GL y up)
+fn glr_scissor() {
+    if (clip_x0 == glr_scx0 && clip_y0 == glr_scy0 && clip_x1 == glr_scx1 && clip_y1 == glr_scy1) { return; }
+    glr_scx0 = clip_x0; glr_scy0 = clip_y0; glr_scx1 = clip_x1; glr_scy1 = clip_y1;
+    gl_Scissor(clip_x0, glr_h - clip_y1, su_max(0, clip_x1 - clip_x0), su_max(0, clip_y1 - clip_y0));
+}
+
+fn glr_quad(i: int, x0: float, y0: float, x1: float, y1: float) {
+    glr_stage[i] = x0; glr_stage[i + 1] = y0;
+    glr_stage[i + 2] = x1; glr_stage[i + 3] = y0;
+    glr_stage[i + 4] = x0; glr_stage[i + 5] = y1;
+    glr_stage[i + 6] = x1; glr_stage[i + 7] = y1;
+}
+
+fn glr_upload(nfloats: int) {
+    gl_BufferData(GL_ARRAY_BUFFER, nfloats * 4, glr_stage as *u8, GL_STREAM_DRAW);
+}
+
+// ------------------------------------------------------------------ frame
+
+/// binds the offscreen framebuffer and sets the fixed state; called at the start of every frame
+fn glr_begin() {
+    gl_BindFramebuffer(GL_FRAMEBUFFER, glr_fbo[0] as int);
+    gl_Viewport(0, 0, glr_w, glr_h);
+    gl_Enable(GL_SCISSOR_TEST);
+    gl_Disable(GL_DEPTH_TEST);
+    gl_Disable(GL_CULL_FACE);
+    gl_Enable(GL_BLEND);
+    gl_BlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);     // premultiplied alpha
+    gl_UseProgram(glr_prog);
+    gl_BindVertexArray(glr_vao[0] as int);
+    gl_BindBuffer(GL_ARRAY_BUFFER, glr_vbo[0] as int);
+    gl_StencilMask(0xFF);
+    glr_scx0 = -1;
+    glr_frame_draws = 0;
+}
+
+/// clears the clip rectangle to transparent black (translucent windows start every region from nothing)
+fn glr_clear_clip() {
+    glr_scissor();
+    gl_ColorMask(1, 1, 1, 1);
+    gl_ClearColor(0.0, 0.0, 0.0, 0.0);
+    gl_ClearStencil(0);
+    gl_Clear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+}
+
+/// the clip rectangle is about to receive a full repaint: clear the stencil there (it is always left at zero, this is a safety net)
+fn glr_note_region() { glr_pending = 1; }
+
+/// non-zero fill of the path buffer (device space) with the current paint
+fn glr_fill() {
+    if (pn < 3 || pcn == 0) { return; }
+    // bounding box and triangle fans
+    var minx = pp[0]; var maxx = pp[0]; var miny = pp[1]; var maxy = pp[1];
+    var tris = 0;
+    for (c in 0..pcn) {
+        let s = pcs[c];
+        let e = c + 1 < pcn ? pcs[c + 1] : pn;
+        if (e - s >= 3) { tris = tris + (e - s - 2); }
+    }
+    if (tris == 0) { return; }
+    glr_stage_need(tris * 6 + 8);
+    var k = 0;
+    for (c in 0..pcn) {
+        let s = pcs[c];
+        let e = c + 1 < pcn ? pcs[c + 1] : pn;
+        if (e - s < 3) { continue; }
+        let ax = pp[s * 2]; let ay = pp[s * 2 + 1];
+        for (i in s + 1..e - 1) {
+            let bx = pp[i * 2]; let by = pp[i * 2 + 1];
+            let cx = pp[i * 2 + 2]; let cy = pp[i * 2 + 3];
+            glr_stage[k] = ax; glr_stage[k + 1] = ay; glr_stage[k + 2] = bx; glr_stage[k + 3] = by; glr_stage[k + 4] = cx; glr_stage[k + 5] = cy;
+            k = k + 6;
+        }
+    }
+    for (i in 0..pn) {
+        let x = pp[i * 2]; let y = pp[i * 2 + 1];
+        if (x < minx) { minx = x; } if (x > maxx) { maxx = x; }
+        if (y < miny) { miny = y; } if (y > maxy) { maxy = y; }
+    }
+    // the cover quad is clipped to the visible area; nothing to do when it is empty
+    if (maxx < float(clip_x0) || minx > float(clip_x1) || maxy < float(clip_y0) || miny > float(clip_y1)) { return; }
+    let qi = k;
+    glr_quad(qi, minx - 1.0, miny - 1.0, maxx + 1.0, maxy + 1.0);
+    glr_upload(qi + 8);
+    glr_scissor();
+    glr_set_paint(0);
+    glr_upload_u();
+    // pass 1: winding numbers into the stencil buffer
+    gl_Enable(GL_STENCIL_TEST);
+    gl_ColorMask(0, 0, 0, 0);
+    gl_StencilFunc(GL_ALWAYS, 0, 0xFF);
+    gl_StencilOpSeparate(GL_FRONT, GL_KEEP, GL_KEEP, GL_INCR_WRAP);
+    gl_StencilOpSeparate(GL_BACK, GL_KEEP, GL_KEEP, GL_DECR_WRAP);
+    gl_EnableVertexAttribArray(0);
+    gl_VertexAttribPointer(0, 2, GL_FLOAT, 0, 8, 0);
+    gl_DrawArrays(GL_TRIANGLES, 0, tris * 3);
+    // pass 2: cover where the winding number is not zero, and reset the stencil
+    gl_ColorMask(1, 1, 1, 1);
+    gl_StencilFunc(GL_NOTEQUAL, 0, 0xFF);
+    gl_StencilOp(GL_KEEP, GL_ZERO, GL_ZERO);
+    gl_DrawArrays(GL_TRIANGLE_STRIP, tris * 3, 4);
+    gl_Disable(GL_STENCIL_TEST);
+    glr_frame_draws = glr_frame_draws + 2;
+    glr_pending = 1;
+}
+
+/// one quad with the signed-distance shader: mode 1 fill, 2 stroke, 3 shadow
+fn glr_sdf_quad(mode: int, x0: float, y0: float, x1: float, y1: float, bx: float, by: float, bw: float, bh: float, r: float, hw: float) {
+    glr_stage_need(8);
+    glr_quad(0, x0, y0, x1, y1);
+    glr_upload(8);
+    glr_scissor();
+    glr_set_paint(mode);
+    glr_u4(14, bx + bw / 2.0, by + bh / 2.0, bw / 2.0 - r, bh / 2.0 - r);
+    glr_u4(15, r, hw, 0.0, 0.0);
+}
+
+fn glr_draw_quad() {
+    gl_EnableVertexAttribArray(0);
+    gl_VertexAttribPointer(0, 2, GL_FLOAT, 0, 8, 0);
+    glr_upload_u();
+    gl_DrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glr_frame_draws++;
+    glr_pending = 1;
+}
+
+fn glr_rrect_fill(bx: float, by: float, bw: float, bh: float, r0: float) {
+    var r = r0;
+    if (r > bw / 2.0) { r = bw / 2.0; }
+    if (r > bh / 2.0) { r = bh / 2.0; }
+    if (r < 0.0) { r = 0.0; }
+    if (bx + bw < float(clip_x0) || bx > float(clip_x1) || by + bh < float(clip_y0) || by > float(clip_y1)) { return; }
+    glr_sdf_quad(1, bx - 1.0, by - 1.0, bx + bw + 1.0, by + bh + 1.0, bx, by, bw, bh, r, 0.0);
+    glr_draw_quad();
+}
+
+fn glr_rrect_stroke(bx: float, by: float, bw: float, bh: float, r0: float, sw: float) {
+    var r = r0;
+    if (r > bw / 2.0) { r = bw / 2.0; }
+    if (r > bh / 2.0) { r = bh / 2.0; }
+    if (r < 0.0) { r = 0.0; }
+    let hw = sw / 2.0;
+    glr_sdf_quad(2, bx - hw - 1.0, by - hw - 1.0, bx + bw + hw + 1.0, by + bh + hw + 1.0, bx, by, bw, bh, r, hw);
+    glr_draw_quad();
+}
+
+/// the drop shadow of a card; (bx, by, bw, bh) is the card in device pixels
+fn glr_shadow(bx: float, by: float, bw: float, bh: float, r: float, blur: float, off: float, amp: float) {
+    pt_kind = PK_SOLID; pt_color = 0; pt_alpha = 1.0; pt_lighten = 0;
+    glr_sdf_quad(3, bx - blur - 1.0, by - blur - 1.0, bx + bw + blur + 1.0, by + bh + blur + off + 1.0, bx, by + off, bw, bh, r, 0.0);
+    glr_u4(2, 0.0, 0.0, amp, blur);
+    glr_u4(6, bx + r, by + r, bx + bw - r, by + bh - r);        // the part of the card that hides the shadow
+    glr_draw_quad();
+}
+
+/// rounded window shape for translucent windows: scales the four corner squares by the coverage of a circle of radius r
+fn glr_round_window(r: int) {
+    if (r <= 0) { return; }
+    gl_BlendFuncSeparate(GL_ZERO, GL_SRC_ALPHA, GL_ZERO, GL_SRC_ALPHA);
+    let fr = float(r);
+    for (corner in 0..4) {
+        let right = (corner & 1) != 0; let bottom = (corner & 2) != 0;
+        let x0 = right ? float(glr_w - r) : 0.0;
+        let y0 = bottom ? float(glr_h - r) : 0.0;
+        glr_stage_need(8);
+        glr_quad(0, x0, y0, x0 + fr, y0 + fr);
+        glr_upload(8);
+        glr_scissor();
+        pt_kind = PK_SOLID; pt_alpha = 1.0; pt_lighten = 0;
+        glr_set_paint(4);
+        glr_u4(14, right ? float(glr_w - r) : fr, bottom ? float(glr_h - r) : fr, 0.0, 0.0);
+        glr_u4(15, fr, 0.0, 0.0, 0.0);
+        glr_draw_quad();
+    }
+    gl_BlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+}
+
+/// resolves the multisampled frame into the window's back buffer (the platform layer then swaps)
+fn glr_resolve_to_window() {
+    gl_Disable(GL_SCISSOR_TEST);
+    gl_BindFramebuffer(GL_READ_FRAMEBUFFER, glr_fbo[0] as int);
+    gl_BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    gl_BlitFramebuffer(0, 0, glr_w, glr_h, 0, 0, glr_w, glr_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    gl_BindFramebuffer(GL_FRAMEBUFFER, glr_fbo[0] as int);
+    gl_Enable(GL_SCISSOR_TEST);
+    glr_scx0 = -1;
+}
+
+/// the whole frame as 0xAARRGGBB pixels into the CPU framebuffer (screenshots, tests, translucent read-back)
+fn glr_read_frame() -> bool {
+    if (gfx_px == null || gfx_w != glr_w || gfx_h != glr_h) { return false; }
+    if (glr_rfbo[0] == 0) {
+        gl_GenFramebuffers(1, &glr_rfbo[0] as *u8);
+        gl_GenRenderbuffers(1, &glr_rb[2] as *u8);
+        gl_BindRenderbuffer(GL_RENDERBUFFER, glr_rb[2] as int);
+        gl_RenderbufferStorageMultisample(GL_RENDERBUFFER, 0, GL_RGBA8, glr_w, glr_h);
+        gl_BindFramebuffer(GL_FRAMEBUFFER, glr_rfbo[0] as int);
+        gl_FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, glr_rb[2] as int);
+    }
+    gl_Disable(GL_SCISSOR_TEST);
+    gl_BindFramebuffer(GL_READ_FRAMEBUFFER, glr_fbo[0] as int);
+    gl_BindFramebuffer(GL_DRAW_FRAMEBUFFER, glr_rfbo[0] as int);
+    gl_BlitFramebuffer(0, 0, glr_w, glr_h, 0, 0, glr_w, glr_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    gl_BindFramebuffer(GL_READ_FRAMEBUFFER, glr_rfbo[0] as int);
+    gl_PixelStorei(GL_PACK_ALIGNMENT, 1);
+    // rows come back bottom-up: read the whole frame into the top of a scratch area and flip while copying
+    let tmp = alloc(glr_w * glr_h * 4 + 16) as *u8;
+    gl_ReadPixels(0, 0, glr_w, glr_h, GL_BGRA, GL_UNSIGNED_BYTE, tmp);
+    let rowb = glr_w * 4;
+    for (y in 0..glr_h) { memcpy((gfx_px as *u8) + y * rowb, tmp + (glr_h - 1 - y) * rowb, rowb); }
+    free(tmp);
+    if (gfx_alpha == 0) {                                  // an opaque window: the colour buffer's alpha is not meaningful
+        let n = gfx_w * gfx_h;
+        for (i in 0..n) { gfx_px[i] = (gfx_px[i] as int | 0xFF000000) as u32; }
+    }
+    gl_BindFramebuffer(GL_FRAMEBUFFER, glr_fbo[0] as int);
+    gl_Enable(GL_SCISSOR_TEST);
+    glr_scx0 = -1;
+    return gl_GetError() == 0;
+}
+
+// ------------------------------------------------------------------ set-up
+
+fn glr_msaa_choice(maxs: int) -> int {
+    var want = 8;
+    let e = su_getenv("SMOKE_UI_MSAA");
+    if (e != null && e[0] >= '0' && e[0] <= '9') { want = atoi(e); }
+    var s = 0;
+    for (cand in 0..5) {
+        let c = cand == 0 ? 0 : (1 << cand);                // 0, 2, 4, 8, 16
+        if (c <= want && c <= maxs) { s = c; }
+    }
+    return s;
+}
+
+/// a quick end-to-end check: a rectangle (signed-distance path) and a triangle (stencil-then-cover path) are drawn,
+/// read back and two pixels are compared; a driver that fails this is not used
+fn glr_selftest() -> bool {
+    clip_x0 = 0; clip_y0 = 0; clip_x1 = glr_w; clip_y1 = glr_h;
+    glr_begin();
+    glr_clear_clip();
+    g_alpha = 1.0;
+    pt_kind = PK_SOLID; pt_color = 0xFF0000; pt_alpha = 1.0; pt_lighten = 0;
+    glr_rrect_fill(0.0, 0.0, float(glr_w), float(glr_h), 0.0);
+    path_reset();
+    path_move_dev(0.0, 0.0); path_pt(float(glr_w), 0.0); path_pt(0.0, float(glr_h)); path_end_contour(1);
+    pt_color = 0x0000FF;
+    glr_fill();
+    let saved_px = gfx_px; let saved_w = gfx_w; let saved_h = gfx_h; let saved_a = gfx_alpha;
+    let tmp = alloc(glr_w * glr_h * 4 + 16) as *u32;
+    gfx_px = tmp; gfx_w = glr_w; gfx_h = glr_h; gfx_alpha = 1;
+    let ok = glr_read_frame();
+    let tl = (tmp[(glr_h / 5) * glr_w + glr_w / 5] as int) & 0xFFFFFF;                 // upper-left: inside the triangle -> blue
+    let br = (tmp[(glr_h * 4 / 5) * glr_w + glr_w * 4 / 5] as int) & 0xFFFFFF;         // lower-right: only the rectangle -> red
+    gfx_px = saved_px; gfx_w = saved_w; gfx_h = saved_h; gfx_alpha = saved_a;
+    free(tmp as *u8);
+    path_reset();
+    return ok && (tl & 0xFF) > 0xC0 && ((tl >> 16) & 0xFF) < 0x40 && ((br >> 16) & 0xFF) > 0xC0 && (br & 0xFF) < 0x40;
+}
+
+/// builds everything the renderer needs inside a current OpenGL context of size w x h; false (and glr_err) when it cannot be used
+fn glr_init(w: int, h: int, es: int, allow_soft: bool) -> bool {
+    gpu_on = 0;
+    glr_es = es;
+    if (gl_loaded == 0) { return glr_fail("OpenGL entry points missing"); }
+    glr_renderer = gl_GetString(GL_RENDERER);
+    glr_version = gl_GetString(GL_VERSION);
+    if (glr_renderer == null || glr_version == null) { return glr_fail("no OpenGL context"); }
+    glr_soft = glr_is_software(glr_renderer) ? 1 : 0;
+    if (glr_soft != 0 && !allow_soft) { return glr_fail("only a software OpenGL renderer is available"); }
+    var maxs: u32[2];
+    gl_GetIntegerv(GL_MAX_SAMPLES, &maxs[0] as *u8);
+    glr_samples = glr_msaa_choice(maxs[0] as int);
+    if (!glr_build_program()) { return glr_fail("shader compilation failed"); }
+    gl_GenVertexArrays(1, &glr_vao[0] as *u8);
+    gl_GenBuffers(1, &glr_vbo[0] as *u8);
+    if (!glr_make_fbo(w, h)) {
+        if (glr_samples > 0) { glr_samples = 0; if (!glr_make_fbo(w, h)) { return glr_fail("framebuffer object incomplete"); } }
+        else { return glr_fail("framebuffer object incomplete"); }
+    }
+    if (gl_GetError() != 0) { return glr_fail("OpenGL error during set-up"); }
+    if (!glr_selftest()) { return glr_fail("GPU self-test failed"); }
+    glr_valid = 0;
+    gpu_on = 1;
+    return true;
+}
+
+fn glr_resize(w: int, h: int) {
+    if (gpu_on == 0) { return; }
+    if (!glr_make_fbo(w, h)) { gpu_on = 0; glr_err = "framebuffer object incomplete after resize"; }
+}
+
+fn glr_shutdown() {
+    gpu_on = 0;
+    glr_valid = 0;
+}
+
+/// what the frame was drawn with, for ui_render_path()
+fn glr_desc() -> *u8 {
+    if (gpu_on == 0) { return "CPU (software rasterizer)"; }
+    if (glr_samples > 1) { return glr_es != 0 ? "GPU (OpenGL ES, multisampled)" : "GPU (OpenGL, multisampled)"; }
+    return glr_es != 0 ? "GPU (OpenGL ES)" : "GPU (OpenGL)";
+}
+
+/// ends the frame: resolves the multisampled image into the window and swaps; a lost context drops back to the CPU path
+fn glr_present() {
+    if (gpu_on == 0) { return; }
+    glr_resolve_to_window();
+    glr_valid = 1;
+    glr_draws = glr_frame_draws;
+    glr_pending = 0;
+    if (!be_gl_swap()) { gpu_on = 0; glr_valid = 0; glr_err = "the OpenGL context was lost"; g_full_req = 1; }
+}
+
+// ------------------------------------------------------------------ choosing between GPU and CPU
+
+const GPU_AUTO = 0;                 // GPU when a hardware OpenGL driver is found, otherwise the CPU rasterizer (default)
+const GPU_OFF = 1;                  // always the CPU rasterizer
+const GPU_FORCE = 2;                // the GPU path even on a software OpenGL renderer (testing)
+
+var g_gpu_mode: int;
+
+/// before ui_run: GPU_AUTO | GPU_OFF | GPU_FORCE.  The environment variable SMOKE_UI_GPU (0 / off, auto, force) overrides it.
+fn ui_gpu(mode: int) { g_gpu_mode = mode; }
+
+fn glr_mode() -> int {
+    let e = su_getenv("SMOKE_UI_GPU");
+    if (e != null) {
+        if (e[0] == '0' || e[0] == 'o' || e[0] == 'n') { return GPU_OFF; }
+        if (e[0] == 'f' || e[0] == '2') { return GPU_FORCE; }
+        return GPU_AUTO;
+    }
+    return g_gpu_mode;
+}
+
+/// called once the native window exists: tries to bring up the GPU renderer, leaves the CPU path in place when it cannot
+fn gpu_start(w: int, h: int) -> bool {
+    gpu_on = 0;
+    let mode = glr_mode();
+    if (mode == GPU_OFF) { glr_err = "disabled (SMOKE_UI_GPU=0 / ui_gpu(GPU_OFF))"; return false; }
+    if (!be_gl_open(w, h)) { be_gl_close(); return false; }
+    if (!glr_init(w, h, be_gl_is_es(), mode == GPU_FORCE)) { be_gl_close(); return false; }
+    return true;
+}
+
+fn gpu_stop() {
+    if (gpu_on != 0 || glr_renderer != null) { be_gl_close(); }
+    gpu_on = 0;
+}
+
+/// true while the GPU renderer draws the frames
+fn ui_gpu_active() -> bool { return gpu_on != 0; }
+/// "GPU (OpenGL, multisampled)" or "CPU (software rasterizer)"
+fn ui_render_path() -> *u8 { return glr_desc(); }
+/// why the GPU renderer is not in use (null while it is)
+fn ui_gpu_reason() -> *u8 { return gpu_on != 0 ? null : glr_err; }
+/// the GL_RENDERER / GL_VERSION strings of the context (null before one exists)
+fn ui_gl_renderer() -> *u8 { return glr_renderer; }
+fn ui_gl_version() -> *u8 { return glr_version; }

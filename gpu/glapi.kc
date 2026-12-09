@@ -1,0 +1,216 @@
+// gpu/glapi.kc -- the OpenGL entry points Smoke UI's GPU renderer uses, as plain function-pointer variables.
+//
+// There is no C and no libGL link-time dependency: the platform layer (gpu/egl.kc on Linux, gpu/wgl.kc on Windows) hands
+// `gl_load` a "get procedure address" function and every pointer below is filled from it at run time.  When a pointer
+// is missing the GPU path is simply not used and the CPU rasterizer takes over.  Only integers and pointers cross the
+// call boundary (no floats, except glClearColor-free code paths): uniforms go through the `*fv` entry points.
+//
+// Names are the OpenGL names with `gl_` instead of `gl` (gl_DrawArrays = glDrawArrays).
+
+const GL_DEPTH_BUFFER_BIT = 0x100;
+const GL_STENCIL_BUFFER_BIT = 0x400;
+const GL_COLOR_BUFFER_BIT = 0x4000;
+const GL_POINTS = 0;
+const GL_TRIANGLES = 4;
+const GL_TRIANGLE_STRIP = 5;
+const GL_TRIANGLE_FAN = 6;
+const GL_ZERO = 0;
+const GL_ONE = 1;
+const GL_SRC_ALPHA = 0x302;
+const GL_ONE_MINUS_SRC_ALPHA = 0x303;
+const GL_FRONT = 0x404;
+const GL_BACK = 0x405;
+const GL_FRONT_AND_BACK = 0x408;
+const GL_CULL_FACE = 0xB44;
+const GL_DEPTH_TEST = 0xB71;
+const GL_STENCIL_TEST = 0xB90;
+const GL_BLEND = 0xBE2;
+const GL_SCISSOR_TEST = 0xC11;
+const GL_MULTISAMPLE = 0x809D;
+const GL_UNPACK_ALIGNMENT = 0xCF5;
+const GL_PACK_ALIGNMENT = 0xD05;
+const GL_NO_ERROR = 0;
+const GL_NEVER = 0x200;
+const GL_ALWAYS = 0x207;
+const GL_NOTEQUAL = 0x205;
+const GL_KEEP = 0x1E00;
+const GL_REPLACE = 0x1E01;
+const GL_INCR = 0x1E02;
+const GL_DECR = 0x1E03;
+const GL_INCR_WRAP = 0x8507;
+const GL_DECR_WRAP = 0x8508;
+const GL_BYTE = 0x1400;
+const GL_UNSIGNED_BYTE = 0x1401;
+const GL_INT = 0x1404;
+const GL_UNSIGNED_INT = 0x1405;
+const GL_FLOAT = 0x1406;
+const GL_RGBA = 0x1908;
+const GL_BGRA = 0x80E1;
+const GL_VENDOR = 0x1F00;
+const GL_RENDERER = 0x1F01;
+const GL_VERSION = 0x1F02;
+const GL_SHADING_LANGUAGE_VERSION = 0x8B8C;
+const GL_MAX_SAMPLES = 0x8D57;
+const GL_ARRAY_BUFFER = 0x8892;
+const GL_STREAM_DRAW = 0x88E0;
+const GL_DYNAMIC_DRAW = 0x88E8;
+const GL_STATIC_DRAW = 0x88E4;
+const GL_FRAGMENT_SHADER = 0x8B30;
+const GL_VERTEX_SHADER = 0x8B31;
+const GL_COMPILE_STATUS = 0x8B81;
+const GL_LINK_STATUS = 0x8B82;
+const GL_INFO_LOG_LENGTH = 0x8B84;
+const GL_FRAMEBUFFER = 0x8D40;
+const GL_READ_FRAMEBUFFER = 0x8CA8;
+const GL_DRAW_FRAMEBUFFER = 0x8CA9;
+const GL_RENDERBUFFER = 0x8D41;
+const GL_COLOR_ATTACHMENT0 = 0x8CE0;
+const GL_DEPTH_STENCIL_ATTACHMENT = 0x821A;
+const GL_DEPTH24_STENCIL8 = 0x88F0;
+const GL_RGBA8 = 0x8058;
+const GL_FRAMEBUFFER_COMPLETE = 0x8CD5;
+const GL_NEAREST = 0x2600;
+const GL_LINEAR = 0x2601;
+const GL_SAMPLES = 0x80A9;
+const GL_STENCIL_BITS = 0xD57;
+
+var gl_GetString: fn(int) -> *u8;
+var gl_GetError: fn() -> i32;
+var gl_GetIntegerv: fn(int, *u8) -> int;
+var gl_Enable: fn(int) -> int;
+var gl_Disable: fn(int) -> int;
+var gl_Viewport: fn(int, int, int, int) -> int;
+var gl_Scissor: fn(int, int, int, int) -> int;
+var gl_Clear: fn(int) -> int;
+var gl_ClearColor: fn(f32, f32, f32, f32) -> int;
+var gl_ClearStencil: fn(int) -> int;
+var gl_ColorMask: fn(int, int, int, int) -> int;
+var gl_StencilMask: fn(int) -> int;
+var gl_StencilFunc: fn(int, int, int) -> int;
+var gl_StencilOp: fn(int, int, int) -> int;
+var gl_StencilOpSeparate: fn(int, int, int, int) -> int;
+var gl_BlendFunc: fn(int, int) -> int;
+var gl_BlendFuncSeparate: fn(int, int, int, int) -> int;
+var gl_DrawArrays: fn(int, int, int) -> int;
+var gl_PixelStorei: fn(int, int) -> int;
+var gl_ReadPixels: fn(int, int, int, int, int, int, *u8) -> int;
+var gl_Finish: fn() -> int;
+var gl_Flush: fn() -> int;
+
+var gl_GenBuffers: fn(int, *u8) -> int;
+var gl_DeleteBuffers: fn(int, *u8) -> int;
+var gl_BindBuffer: fn(int, int) -> int;
+var gl_BufferData: fn(int, int, *u8, int) -> int;
+var gl_BufferSubData: fn(int, int, int, *u8) -> int;
+var gl_GenVertexArrays: fn(int, *u8) -> int;
+var gl_BindVertexArray: fn(int) -> int;
+var gl_EnableVertexAttribArray: fn(int) -> int;
+var gl_VertexAttribPointer: fn(int, int, int, int, int, int) -> int;
+
+var gl_CreateShader: fn(int) -> u32;
+var gl_ShaderSource: fn(int, int, *u8, *u8) -> int;
+var gl_CompileShader: fn(int) -> int;
+var gl_GetShaderiv: fn(int, int, *u8) -> int;
+var gl_GetShaderInfoLog: fn(int, int, *u8, *u8) -> int;
+var gl_DeleteShader: fn(int) -> int;
+var gl_CreateProgram: fn() -> u32;
+var gl_AttachShader: fn(int, int) -> int;
+var gl_BindAttribLocation: fn(int, int, *u8) -> int;
+var gl_LinkProgram: fn(int) -> int;
+var gl_GetProgramiv: fn(int, int, *u8) -> int;
+var gl_GetProgramInfoLog: fn(int, int, *u8, *u8) -> int;
+var gl_UseProgram: fn(int) -> int;
+var gl_DeleteProgram: fn(int) -> int;
+var gl_GetUniformLocation: fn(int, *u8) -> i32;
+var gl_Uniform1i: fn(int, int) -> int;
+var gl_Uniform4fv: fn(int, int, *u8) -> int;
+
+var gl_GenFramebuffers: fn(int, *u8) -> int;
+var gl_DeleteFramebuffers: fn(int, *u8) -> int;
+var gl_BindFramebuffer: fn(int, int) -> int;
+var gl_GenRenderbuffers: fn(int, *u8) -> int;
+var gl_DeleteRenderbuffers: fn(int, *u8) -> int;
+var gl_BindRenderbuffer: fn(int, int) -> int;
+var gl_RenderbufferStorageMultisample: fn(int, int, int, int, int) -> int;
+var gl_FramebufferRenderbuffer: fn(int, int, int, int) -> int;
+var gl_CheckFramebufferStatus: fn(int) -> u32;
+var gl_BlitFramebuffer: fn(int, int, int, int, int, int, int, int, int, int) -> int;
+var gl_ReadBuffer: fn(int) -> int;
+var gl_DrawBuffer: fn(int) -> int;
+
+var gl_loaded: int;             // 1 when every entry point above was found
+var gl_missing: *u8;            // name of the first missing entry point (diagnostics)
+
+fn gl_get(getp: fn(*u8) -> int, name: *u8) -> int {
+    let p = getp(name);
+    // some drivers return small integers (1, 2, 3, -1) instead of null for functions they do not have
+    if (p == 0 || p == 1 || p == 2 || p == 3 || p == -1) { if (gl_missing == null) { gl_missing = name; } return 0; }
+    return p;
+}
+
+/// fills every pointer through `getp` (a function returning the address of an OpenGL function by name, 0 when unknown)
+fn gl_load(getp: fn(*u8) -> int) -> bool {
+    gl_missing = null;
+    gl_GetString = gl_get(getp, "glGetString") as fn(int) -> *u8;
+    gl_GetError = gl_get(getp, "glGetError") as fn() -> i32;
+    gl_GetIntegerv = gl_get(getp, "glGetIntegerv") as fn(int, *u8) -> int;
+    gl_Enable = gl_get(getp, "glEnable") as fn(int) -> int;
+    gl_Disable = gl_get(getp, "glDisable") as fn(int) -> int;
+    gl_Viewport = gl_get(getp, "glViewport") as fn(int, int, int, int) -> int;
+    gl_Scissor = gl_get(getp, "glScissor") as fn(int, int, int, int) -> int;
+    gl_Clear = gl_get(getp, "glClear") as fn(int) -> int;
+    gl_ClearColor = gl_get(getp, "glClearColor") as fn(f32, f32, f32, f32) -> int;
+    gl_ClearStencil = gl_get(getp, "glClearStencil") as fn(int) -> int;
+    gl_ColorMask = gl_get(getp, "glColorMask") as fn(int, int, int, int) -> int;
+    gl_StencilMask = gl_get(getp, "glStencilMask") as fn(int) -> int;
+    gl_StencilFunc = gl_get(getp, "glStencilFunc") as fn(int, int, int) -> int;
+    gl_StencilOp = gl_get(getp, "glStencilOp") as fn(int, int, int) -> int;
+    gl_StencilOpSeparate = gl_get(getp, "glStencilOpSeparate") as fn(int, int, int, int) -> int;
+    gl_BlendFunc = gl_get(getp, "glBlendFunc") as fn(int, int) -> int;
+    gl_BlendFuncSeparate = gl_get(getp, "glBlendFuncSeparate") as fn(int, int, int, int) -> int;
+    gl_DrawArrays = gl_get(getp, "glDrawArrays") as fn(int, int, int) -> int;
+    gl_PixelStorei = gl_get(getp, "glPixelStorei") as fn(int, int) -> int;
+    gl_ReadPixels = gl_get(getp, "glReadPixels") as fn(int, int, int, int, int, int, *u8) -> int;
+    gl_Finish = gl_get(getp, "glFinish") as fn() -> int;
+    gl_Flush = gl_get(getp, "glFlush") as fn() -> int;
+    gl_GenBuffers = gl_get(getp, "glGenBuffers") as fn(int, *u8) -> int;
+    gl_DeleteBuffers = gl_get(getp, "glDeleteBuffers") as fn(int, *u8) -> int;
+    gl_BindBuffer = gl_get(getp, "glBindBuffer") as fn(int, int) -> int;
+    gl_BufferData = gl_get(getp, "glBufferData") as fn(int, int, *u8, int) -> int;
+    gl_BufferSubData = gl_get(getp, "glBufferSubData") as fn(int, int, int, *u8) -> int;
+    gl_GenVertexArrays = gl_get(getp, "glGenVertexArrays") as fn(int, *u8) -> int;
+    gl_BindVertexArray = gl_get(getp, "glBindVertexArray") as fn(int) -> int;
+    gl_EnableVertexAttribArray = gl_get(getp, "glEnableVertexAttribArray") as fn(int) -> int;
+    gl_VertexAttribPointer = gl_get(getp, "glVertexAttribPointer") as fn(int, int, int, int, int, int) -> int;
+    gl_CreateShader = gl_get(getp, "glCreateShader") as fn(int) -> u32;
+    gl_ShaderSource = gl_get(getp, "glShaderSource") as fn(int, int, *u8, *u8) -> int;
+    gl_CompileShader = gl_get(getp, "glCompileShader") as fn(int) -> int;
+    gl_GetShaderiv = gl_get(getp, "glGetShaderiv") as fn(int, int, *u8) -> int;
+    gl_GetShaderInfoLog = gl_get(getp, "glGetShaderInfoLog") as fn(int, int, *u8, *u8) -> int;
+    gl_DeleteShader = gl_get(getp, "glDeleteShader") as fn(int) -> int;
+    gl_CreateProgram = gl_get(getp, "glCreateProgram") as fn() -> u32;
+    gl_AttachShader = gl_get(getp, "glAttachShader") as fn(int, int) -> int;
+    gl_BindAttribLocation = gl_get(getp, "glBindAttribLocation") as fn(int, int, *u8) -> int;
+    gl_LinkProgram = gl_get(getp, "glLinkProgram") as fn(int) -> int;
+    gl_GetProgramiv = gl_get(getp, "glGetProgramiv") as fn(int, int, *u8) -> int;
+    gl_GetProgramInfoLog = gl_get(getp, "glGetProgramInfoLog") as fn(int, int, *u8, *u8) -> int;
+    gl_UseProgram = gl_get(getp, "glUseProgram") as fn(int) -> int;
+    gl_DeleteProgram = gl_get(getp, "glDeleteProgram") as fn(int) -> int;
+    gl_GetUniformLocation = gl_get(getp, "glGetUniformLocation") as fn(int, *u8) -> i32;
+    gl_Uniform1i = gl_get(getp, "glUniform1i") as fn(int, int) -> int;
+    gl_Uniform4fv = gl_get(getp, "glUniform4fv") as fn(int, int, *u8) -> int;
+    gl_GenFramebuffers = gl_get(getp, "glGenFramebuffers") as fn(int, *u8) -> int;
+    gl_DeleteFramebuffers = gl_get(getp, "glDeleteFramebuffers") as fn(int, *u8) -> int;
+    gl_BindFramebuffer = gl_get(getp, "glBindFramebuffer") as fn(int, int) -> int;
+    gl_GenRenderbuffers = gl_get(getp, "glGenRenderbuffers") as fn(int, *u8) -> int;
+    gl_DeleteRenderbuffers = gl_get(getp, "glDeleteRenderbuffers") as fn(int, *u8) -> int;
+    gl_BindRenderbuffer = gl_get(getp, "glBindRenderbuffer") as fn(int, int) -> int;
+    gl_RenderbufferStorageMultisample = gl_get(getp, "glRenderbufferStorageMultisample") as fn(int, int, int, int, int) -> int;
+    gl_FramebufferRenderbuffer = gl_get(getp, "glFramebufferRenderbuffer") as fn(int, int, int, int) -> int;
+    gl_CheckFramebufferStatus = gl_get(getp, "glCheckFramebufferStatus") as fn(int) -> u32;
+    gl_BlitFramebuffer = gl_get(getp, "glBlitFramebuffer") as fn(int, int, int, int, int, int, int, int, int, int) -> int;
+    gl_ReadBuffer = gl_get(getp, "glReadBuffer") as fn(int) -> int;
+    gl_DrawBuffer = getp("glDrawBuffer") as fn(int) -> int;      // does not exist in OpenGL ES: optional
+    gl_loaded = gl_missing == null ? 1 : 0;
+    return gl_loaded != 0;
+}

@@ -1,0 +1,755 @@
+// app/app.kc -- the runtime: input -> widgets, focus, timers, frames.
+//
+//   ui_init("Title", 900, 640);  ...build widgets...  ui_run();
+//
+// Every state change rebuilds the SVG scene (layout -> markup -> parse); animation frames only re-evaluate the
+// parsed scene at the new time, so an idle window costs nothing and an animating one stays at ~30 fps.
+
+const MAX_TIMERS = 32;
+
+struct Timer { alive: int, ms: int, due: int, repeat: int, arg: int, cb: fn(int) }
+
+var tmr: Timer[32];
+var g_need_build: int = 1;
+var g_full_req: int = 1;      // something changed in an unknown way: redraw the whole window
+var g_hover: int;
+var g_down: int;
+var dm_x0: int; var dm_y0: int; var dm_x1: int; var dm_y1: int; var dm_on: int;      // pending damage rectangle
+var lv_x0: int; var lv_y0: int; var lv_x1: int; var lv_y1: int; var lv_on: int; var lv_full: int;   // area of the animations seen in the last frame
+var g_tween_active: int;
+var g_frame_stats_n: int; var g_frame_stats_ms: int;     // measured frame cost (ui_frame_ms)
+var g_need_draw: int = 1;
+var g_drag: int;
+var g_scene_buf: *u8;
+var g_headless: int;
+var g_clock_override: int = -1;
+var g_anim_live: int;
+var hit_ord: int[8200];
+var hit_n: int;
+var g_last_click: int;
+var g_frame_ms: int = 16;     // minimum time between animation frames (ui_max_fps)
+var g_mx: int; var g_my: int;
+
+/// the scene changed in a way the app cannot localise: rebuild and redraw everything
+fn su_dirty() { g_need_build = 1; g_full_req = 1; }
+
+fn dmg_rect(x: int, y: int, w: int, h: int) {
+    if (dm_on == 0) { dm_x0 = x; dm_y0 = y; dm_x1 = x + w; dm_y1 = y + h; dm_on = 1; return; }
+    dm_x0 = su_min(dm_x0, x); dm_y0 = su_min(dm_y0, y); dm_x1 = su_max(dm_x1, x + w); dm_y1 = su_max(dm_y1, y + h);
+}
+
+fn dmg_widget(id: int, margin: int) {
+    let w = &wp[id];
+    dmg_rect(w->x - margin, w->y - margin, w->w + margin * 2, w->h + margin * 2);
+}
+
+/// only this widget changed (hover, value ease ...): rebuild but redraw just its rectangle
+fn su_touch(id: int) { g_need_build = 1; dmg_widget(id, 8); }
+
+/// exponential-style easing of an int toward a target; dt and tau in ms
+fn su_ease(cur: int, target: int, dt: int, tau: int) -> int {
+    if (cur == target) { return cur; }
+    let k = su_min(1000, dt * 1000 / (tau + dt));
+    let d = target - cur;
+    var step = d * k / 1000;
+    if (step == 0) { step = d > 0 ? 1 : -1; }
+    if (su_abs(step) > su_abs(d)) { step = d; }
+    return cur + step;
+}
+
+/// advances every transition by dt ms: hover / press shading, toggles, progress values, the tab indicator, smooth
+/// scrolling. Touches only the rectangles of widgets that changed. Returns true while something is still moving.
+fn su_tween_step(dt: int, settle: bool) -> bool {
+    var active = false;
+    if (sc_light == null) { return false; }
+    for (id in 1..w_next) {
+        let w = &wp[id];
+        if (w->alive == 0 || !su_vis(id)) { continue; }
+        let k = w->kind;
+        let ht = id == g_hover ? 1000 : 0;
+        let pt2 = (id == g_down && g_hover == id) ? 1000 : 0;
+        if (w->hov != ht || w->prs != pt2) {
+            w->hov = settle ? ht : su_ease(w->hov, ht, dt, 70);
+            w->prs = settle ? pt2 : su_ease(w->prs, pt2, dt, 40);
+            sc_light[id] = (w->hov * 70 - w->prs * 140) / 1000;
+            su_touch(id);
+            if (w->hov != ht || w->prs != pt2) { active = true; }
+        }
+        if (k == K_CHECK || k == K_SWITCH || k == K_RADIO) {
+            let tg = (w->flags & F_CHECKED) != 0 ? 1000 : 0;
+            if (w->tgl < 0) { w->tgl = tg; }
+            else if (w->tgl != tg) {
+                w->tgl = settle ? tg : su_ease(w->tgl, tg, dt, 85);
+                su_touch(id);
+                if (w->tgl != tg) { active = true; }
+            }
+        } else if (k == K_PROGRESS || k == K_RING) {
+            if (w->value >= 0) {
+                let tg = su_clamp(w->value, 0, 100) * 10;
+                if (w->dval < 0) { w->dval = tg; }
+                else if (w->dval != tg) {
+                    w->dval = settle ? tg : su_ease(w->dval, tg, dt, 110);
+                    su_touch(id);
+                    if (w->dval != tg) { active = true; }
+                }
+            }
+        } else if (k == K_TABS) {
+            var tx0 = 0; var tw0 = 0;
+            su_tab_target(w, &tx0, &tw0);
+            if (w->ind_x < 0) { w->ind_x = tx0; w->ind_w = tw0; }
+            else if (w->ind_x != tx0 || w->ind_w != tw0) {
+                w->ind_x = settle ? tx0 : su_ease(w->ind_x, tx0, dt, 90);
+                w->ind_w = settle ? tw0 : su_ease(w->ind_w, tw0, dt, 90);
+                su_touch(id);
+                if (w->ind_x != tx0 || w->ind_w != tw0) { active = true; }
+            }
+        } else if (k == K_SCROLL) {
+            if (w->scroll_t >= 0 && w->scroll != w->scroll_t) {
+                w->scroll = settle ? w->scroll_t : su_ease(w->scroll, w->scroll_t, dt, 80);
+                g_dirty_layout = 1;
+                su_touch(id);
+                if (w->scroll != w->scroll_t) { active = true; }
+            }
+        }
+    }
+    return active;
+}
+
+fn ui_init(title: *u8, w: int, h: int) {
+    wp = alloc(sizeof(W) * MAX_W) as *W;
+    sc_light = alloc(8 * (MAX_W + 2)) as *int;
+    sc_light_n = MAX_W + 1;
+    g_hover = 0; g_down = 0; g_full_req = 1; dm_on = 0; lv_on = 0; lv_full = 0;
+    w_next = 1;
+    g_w = w; g_h = h;
+    g_title = su_str_dup(title);
+    g_t0 = su_now_ms();
+    theme_set(THEME_SMOKE);
+    font_init();
+    gfx_init(w, h);
+    w_root = su_new(K_VSTACK);
+    wp[w_root].gap = 12;
+    wp[w_root].pt = 20; wp[w_root].pr = 20; wp[w_root].pb = 20; wp[w_root].pl = 20;
+    w_cur = w_root; w_sp = 0;
+    g_focus = 0; g_quit = 0;
+    let hl = su_getenv("SMOKE_UI_HEADLESS");
+    if (hl != null) { g_headless = 1; free(hl); }
+    su_dirty(); g_need_draw = 1;
+}
+
+fn ui_theme(id: int) { theme_set(id); su_dirty(); }
+fn ui_accent(rgb: int) { th.ac = rgb; th.ac2 = col_lighten(rgb, 180); su_dirty(); }
+fn ui_headless(on: bool) { g_headless = on ? 1 : 0; }
+fn ui_set_title(t: *u8) { g_title = su_set_str(g_title, t); be_title(g_title); }
+fn ui_redraw() { su_dirty(); }
+/// caps the animation frame rate (default 60)
+fn ui_max_fps(fps: int) { g_frame_ms = 1000 / su_clamp(fps, 5, 120); }
+
+// ------------------------------------------------------------------ timers
+
+fn ui_timer(ms: int, cb: fn(int), arg: int) -> int {
+    for (i in 0..MAX_TIMERS) {
+        if (tmr[i].alive == 0) {
+            tmr[i].alive = 1; tmr[i].ms = ms; tmr[i].due = su_now_ms() + ms; tmr[i].repeat = 1; tmr[i].arg = arg; tmr[i].cb = cb;
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
+fn ui_after(ms: int, cb: fn(int), arg: int) -> int {
+    let t = ui_timer(ms, cb, arg);
+    if (t > 0) { tmr[t - 1].repeat = 0; }
+    return t;
+}
+
+fn ui_timer_stop(t: int) { if (t > 0 && t <= MAX_TIMERS) { tmr[t - 1].alive = 0; } }
+
+fn su_run_timers() {
+    let now = su_now_ms();
+    for (i in 0..MAX_TIMERS) {
+        if (tmr[i].alive != 0 && now >= tmr[i].due) {
+            let cb = tmr[i].cb;
+            let arg = tmr[i].arg;
+            if (tmr[i].repeat != 0) { tmr[i].due = now + tmr[i].ms; } else { tmr[i].alive = 0; }
+            cb(arg);
+            su_dirty();
+        }
+    }
+    // expired toasts
+    var c = wp[w_root].first;
+    while (c != 0) {
+        let nx = wp[c].next;
+        if (wp[c].kind == K_TOAST && now >= wp[c].value) { ui_remove(c); su_dirty(); }
+        c = nx;
+    }
+}
+
+fn su_next_timer_ms() -> int {
+    var best = 1000;
+    let now = su_now_ms();
+    for (i in 0..MAX_TIMERS) {
+        if (tmr[i].alive != 0) { best = su_min(best, su_max(0, tmr[i].due - now)); }
+    }
+    var c = wp[w_root].first;
+    while (c != 0) {
+        if (wp[c].kind == K_TOAST) { best = su_min(best, su_max(0, wp[c].value - now)); }
+        c = wp[c].next;
+    }
+    return best;
+}
+
+// ------------------------------------------------------------------ hit testing
+
+fn su_interactive(w: *W) -> bool {
+    let k = w->kind;
+    if (k == K_BUTTON || k == K_ICONBTN || k == K_CHECK || k == K_RADIO || k == K_SWITCH || k == K_SLIDER || k == K_INPUT
+        || k == K_TABS || k == K_SELECT || k == K_ACCORD || k == K_MODAL || k == K_TITLEBAR || k == K_WINCTL) { return true; }
+    return w->on_click != null;
+}
+
+fn su_focusable(w: *W) -> bool {
+    let k = w->kind;
+    if ((w->flags & F_DISABLED) != 0) { return false; }
+    return k == K_BUTTON || k == K_ICONBTN || k == K_CHECK || k == K_RADIO || k == K_SWITCH || k == K_SLIDER || k == K_INPUT
+        || k == K_TABS || k == K_SELECT || (k == K_CHIP && w->on_click != null);
+}
+
+fn su_collect_order(id: int, overlays: bool) {
+    let w = &wp[id];
+    if (!su_vis(id)) { return; }
+    if ((w->flags & F_OVERLAY) != 0 && !overlays) { return; }
+    if (hit_n < 8190) { hit_ord[hit_n] = id; hit_n++; }
+    if (w->kind == K_ACCORD && (w->flags & F_OPEN) == 0) { return; }
+    var c = w->first;
+    while (c != 0) { su_collect_order(c, false); c = wp[c].next; }
+}
+
+fn su_build_order() {
+    hit_n = 0;
+    su_collect_order(w_root, false);
+    var c = wp[w_root].first;
+    while (c != 0) {
+        if ((wp[c].flags & F_OVERLAY) != 0 && su_vis(c)) { su_collect_order(c, true); }
+        c = wp[c].next;
+    }
+}
+
+fn su_popup_geom(id: int, py: *int, ph: *int) {
+    let w = &wp[id];
+    let cnt = su_item_count(w->text);
+    let h = cnt * 36 + 8;
+    var y = w->y + w->h + 6;
+    if (y + h > g_h - 8 && w->y - h - 6 > 8) { y = w->y - h - 6; }
+    *py = y; *ph = h;
+}
+
+fn su_inside(w: *W, x: int, y: int) -> bool { return x >= w->x && x < w->x + w->w && y >= w->y && y < w->y + w->h; }
+
+/// the topmost interactive widget at (x, y), 0 when none. *part = 1 for a select's open list.
+fn su_hit(x: int, y: int, part: *int) -> int {
+    *part = 0;
+    // open select lists float above everything
+    for (id in 1..w_next) {
+        let w = &wp[id];
+        if (w->alive != 0 && w->kind == K_SELECT && (w->flags & F_OPEN) != 0 && su_vis(id)) {
+            var py = 0; var ph = 0;
+            su_popup_geom(id, &py, &ph);
+            if (x >= w->x && x < w->x + w->w && y >= py && y < py + ph) { *part = 1; return id; }
+        }
+    }
+    var i = hit_n - 1;
+    while (i >= 0) {
+        let id = hit_ord[i];
+        let w = &wp[id];
+        i--;
+        if (w->alive == 0 || !su_vis(id) || !su_interactive(w)) { continue; }
+        if ((w->flags & F_DISABLED) != 0 && w->kind != K_MODAL) { if (su_inside(w, x, y)) { return 0; } continue; }
+        if (w->kind == K_MODAL) { return id; }          // a modal blocks everything below it
+        if (w->clip != 0) { if (!su_inside(&wp[w->clip], x, y)) { continue; } }
+        var hx = w->x; var hy = w->y; var hw = w->w; var hh = w->h;
+        if (w->kind == K_ACCORD) { hh = 44; }
+        if (x >= hx && x < hx + hw && y >= hy && y < hy + hh) { return id; }
+    }
+    return 0;
+}
+
+// ------------------------------------------------------------------ text editing
+
+fn su_set_text_raw(w: *W, s: *u8) { if (w->text != null) { free(w->text); } w->text = su_str_dup(s); }
+
+fn su_utf8_len(c: int) -> int { if (c >= 0xF0) { return 4; } if (c >= 0xE0) { return 3; } if (c >= 0xC0) { return 2; } return 1; }
+
+fn su_input_insert(w: *W, t: *u8) {
+    let n = strlen(w->text);
+    let k = strlen(t);
+    if (n + k > 4000) { return; }
+    if (w->caret > n) { w->caret = n; }
+    if (w->caret < 0) { w->caret = 0; }
+    let nb = alloc(n + k + 1) as *u8;
+    memcpy(nb, w->text, w->caret);
+    memcpy(nb + w->caret, t, k);
+    memcpy(nb + w->caret + k, w->text + w->caret, n - w->caret + 1);
+    free(w->text);
+    w->text = nb;
+    w->caret = w->caret + k;
+}
+
+fn su_input_delete(w: *W, from: int, to: int) {
+    let n = strlen(w->text);
+    memcpy(w->text + from, w->text + to, n - to + 1);
+    w->caret = from;
+}
+
+fn su_caret_prev(w: *W) -> int {
+    var c = w->caret;
+    if (c <= 0) { return 0; }
+    c--;
+    while (c > 0 && (w->text[c] as int) >= 128 && (w->text[c] as int) < 192) { c--; }
+    return c;
+}
+
+fn su_caret_next(w: *W) -> int {
+    let n = strlen(w->text);
+    if (w->caret >= n) { return n; }
+    return su_min(n, w->caret + su_utf8_len(w->text[w->caret] as int));
+}
+
+// ------------------------------------------------------------------ events
+
+fn su_change(id: int) {
+    let w = &wp[id];
+    if (w->on_change != null) { let f = w->on_change; f(id); }
+    su_dirty();
+}
+
+fn su_clicked(id: int) {
+    let w = &wp[id];
+    if (w->on_click != null) { let f = w->on_click; f(id); }
+    su_dirty();
+}
+
+fn su_close_selects(except: int) {
+    for (id in 1..w_next) {
+        if (wp[id].alive != 0 && wp[id].kind == K_SELECT && id != except && (wp[id].flags & F_OPEN) != 0) { wp[id].flags = wp[id].flags & (~F_OPEN); su_dirty(); }
+    }
+}
+
+fn su_slider_set(id: int, x: int) {
+    let w = &wp[id];
+    let span = w->w - 20;
+    if (span <= 0) { return; }
+    let v = w->vmin + ((x - (w->x + 10)) * (w->vmax - w->vmin) + span / 2) / span;
+    let nv = su_clamp(v, w->vmin, w->vmax);
+    if (nv != w->value) { w->value = nv; su_change(id); }
+}
+
+fn su_modal_close(id: int) {
+    ui_hide(id);
+    if (wp[id].on_change != null) { let f = wp[id].on_change; f(id); }
+    su_dirty();
+}
+
+fn su_do_click(id: int, part: int, x: int, y: int) {
+    let w = &wp[id];
+    let k = w->kind;
+    if (k == K_BUTTON || k == K_ICONBTN) { ui_play(id, PL_PULSE); su_clicked(id); }
+    else if (k == K_CHECK || k == K_SWITCH) { ui_set_checked(id, (w->flags & F_CHECKED) == 0); su_change(id); }
+    else if (k == K_RADIO) { if ((w->flags & F_CHECKED) == 0) { ui_set_checked(id, true); su_change(id); } }
+    else if (k == K_TABS) {
+        var tx2 = w->x;
+        for (i in 0..su_item_count(w->text)) {
+            var l = 0;
+            let st = su_item(w->text, i, &l);
+            let iw = text_width_n(w->text + st, l, 14, true) + 28;
+            if (x >= tx2 && x < tx2 + iw) { if (w->sel != i) { w->sel = i; su_change(id); } break; }
+            tx2 = tx2 + iw;
+        }
+    }
+    else if (k == K_SELECT) {
+        if (part == 1) {
+            var py = 0; var ph = 0;
+            su_popup_geom(id, &py, &ph);
+            let row = (y - py - 4) / 36;
+            if (row >= 0 && row < su_item_count(w->text)) { w->sel = row; w->flags = w->flags & (~F_OPEN); su_change(id); }
+        } else { w->flags = w->flags ^ F_OPEN; su_dirty(); }
+    }
+    else if (k == K_ACCORD) { w->flags = w->flags ^ F_OPEN; g_dirty_layout = 1; su_dirty(); if (w->on_change != null) { let f = w->on_change; f(id); } }
+    else if (k == K_MODAL) {
+        // inside the panel: close button; outside: dismiss unless F_NOCLOSE
+        if (su_inside(w, x, y)) { if (x >= w->x + w->w - 44 && y < w->y + 46) { su_modal_close(id); } }
+        else if ((w->flags & F_NOCLOSE) == 0) { su_modal_close(id); }
+    }
+    else if (k == K_INPUT) { }
+    else if (k == K_WINCTL) {
+        su_clicked(id);
+        if ((w->flags & F_NOCLOSE) == 0) { su_winctl_default(w->value); }
+        su_dirty();
+    }
+    else if (k == K_TITLEBAR) { su_clicked(id); }
+    else { su_clicked(id); }
+}
+
+fn ev_move(x: int, y: int) {
+    g_mx = x; g_my = y;
+    // a press on the title bar turns into a window move once the pointer travels a few pixels
+    if (g_tb_press != 0 && (su_abs(x - g_tb_px) > 3 || su_abs(y - g_tb_py) > 3)) {
+        g_tb_press = 0; g_down = 0;
+        ui_window_start_move();
+        return;
+    }
+    if (g_drag != 0) { su_slider_set(g_drag, x); return; }
+    if (g_seldrag != 0 && wp[g_seldrag].alive != 0) {
+        let w = &wp[g_seldrag];
+        w->caret = ed_hit(w, x, y);
+        ed_scroll_fix(w);
+        g_need_build = 1; su_dirty();
+        return;
+    }
+    var part = 0;
+    let h = su_hit(x, y, &part);
+    if (h != g_hover) { g_hover = h; g_need_build = 1; }           // the tween step localises the redraw
+    let e = su_edge_at(x, y);
+    if (e >= 0) { su_set_cursor(CUR_EDGE + e); }
+    else if (h != 0 && wp[h].kind == K_INPUT) { su_set_cursor(CUR_IBEAM); }
+    else if (h != 0 && wp[h].kind != K_TITLEBAR && wp[h].kind != K_MODAL) { su_set_cursor(CUR_HAND); }
+    else { su_set_cursor(CUR_ARROW); }
+}
+
+fn ev_down(x: int, y: int) {
+    let edge = su_edge_at(x, y);
+    if (edge >= 0) { g_down = 0; ui_window_start_resize(edge); return; }
+    var part = 0;
+    let h = su_hit(x, y, &part);
+    g_down = h;
+    if (h != 0 && wp[h].kind == K_TITLEBAR) { g_tb_press = 1; g_tb_px = x; g_tb_py = y; }
+    g_hover = h;
+    if (h == 0 || wp[h].kind != K_SELECT) { su_close_selects(h); }
+    if (h != 0 && su_focusable(&wp[h]) && wp[h].kind != K_MODAL) { g_focus = h; }
+    else if (h == 0 || wp[h].kind == K_MODAL) { g_focus = 0; }
+    if (h != 0) {
+        let w = &wp[h];
+        if (w->kind == K_SLIDER && (w->flags & F_DISABLED) == 0) { g_drag = h; su_slider_set(h, x); }
+        if (w->kind == K_INPUT && (w->flags & F_DISABLED) == 0) {
+            // caret from the click position; a drag extends the selection, a double click selects a word
+            w->caret = ed_hit(w, x, y);
+            let now = su_now_ms();
+            if (g_click_w == h && now - g_click_ms < 400) { ed_select_word(w); g_click_ms = 0; g_seldrag = 0; }
+            else { w->sela = 0; g_click_ms = now; g_click_w = h; g_seldrag = h; if (!ed_secret(w)) { w->sela = w->caret + 1; } }
+            ed_wantx = -1;
+            g_need_build = 1;
+        }
+    }
+    su_dirty();
+}
+
+fn ev_up(x: int, y: int) {
+    if (g_tb_press != 0) {
+        // released without moving: a double click toggles maximize
+        g_tb_press = 0;
+        let now = su_now_ms();
+        if (g_tb_last_up != 0 && now - g_tb_last_up < 380) { g_tb_last_up = 0; ui_window_toggle_maximize(); }
+        else { g_tb_last_up = now; }
+    }
+    var part = 0;
+    let h = su_hit(x, y, &part);
+    let was = g_down;
+    g_down = 0;
+    g_seldrag = 0;
+    if (g_drag != 0) { g_drag = 0; su_dirty(); return; }
+    if (was != 0 && h == was) { su_do_click(h, part, x, y); }
+    su_dirty();
+}
+
+var part_unused: int;
+fn ev_wheel(dy: int, x: int, y: int) {
+    // a text area under the pointer scrolls its own text
+    let hh = su_hit(x, y, &part_unused);
+    if (hh != 0 && wp[hh].kind == K_INPUT && (wp[hh].flags & F_MULTI) != 0) {
+        let w = &wp[hh];
+        ed_layout(w);
+        w->ed_sc = su_clamp(w->ed_sc + dy / 2, 0, su_max(0, ed_nl * 20 - (w->h - 18)));
+        g_need_build = 1; su_dirty();
+        return;
+    }
+    // the topmost scroll area under the pointer
+    var best = 0;
+    for (id in 1..w_next) {
+        let w = &wp[id];
+        if (w->alive != 0 && w->kind == K_SCROLL && su_vis(id) && su_inside(w, x, y)) { best = id; }
+    }
+    if (best != 0) {
+        let w = &wp[best];
+        let maxs = su_max(0, w->content_h - w->h);
+        let base = w->scroll_t >= 0 ? w->scroll_t : w->scroll;
+        w->scroll_t = su_clamp(base + dy, 0, maxs);
+        g_need_build = 1;
+    }
+}
+
+fn su_focus_next(dir: int) {
+    var ids: int[512];
+    var n = 0;
+    for (i in 0..hit_n) { if (su_focusable(&wp[hit_ord[i]]) && n < 512) { ids[n] = hit_ord[i]; n++; } }
+    if (n == 0) { return; }
+    var cur = -1;
+    for (i in 0..n) { if (ids[i] == g_focus) { cur = i; } }
+    var nx = cur + dir;
+    if (nx < 0) { nx = n - 1; }
+    if (nx >= n) { nx = 0; }
+    g_focus = ids[nx];
+    su_dirty();
+}
+
+/// a key press: `name` is "Enter", "Backspace", "Left", "Tab", ... or "" for plain text; `text` is the typed UTF-8
+/// text (may be empty); mods: 1 shift, 2 ctrl, 4 alt
+fn ev_key(name: *u8, text: *u8, mods: int) {
+    let f = g_focus;
+    var used = false;
+    if (g_on_key != null) { let cb = g_on_key; cb(name[0] != 0 ? name : text, mods); }
+    // a visible modal gets Escape
+    if (su_str_eq(name, "Escape")) {
+        for (id in 1..w_next) {
+            if (wp[id].alive != 0 && wp[id].kind == K_MODAL && su_vis(id)) { su_modal_close(id); used = true; }
+        }
+        su_close_selects(0);
+        if (used) { return; }
+    }
+    if (su_str_eq(name, "Tab")) { su_focus_next((mods & 1) != 0 ? -1 : 1); return; }
+    if (f == 0 || wp[f].alive == 0) { su_dirty(); return; }
+    let w = &wp[f];
+    let k = w->kind;
+    if (k == K_INPUT) {
+        if (su_str_eq(name, "Enter") && (w->flags & F_MULTI) == 0) { su_clicked(f); }
+        else if (ed_key(w, name, text, mods)) { su_change(f); }
+        g_need_build = 1;
+        su_dirty();
+        return;
+    }
+    if (k == K_BUTTON || k == K_ICONBTN || k == K_CHIP) { if (su_str_eq(name, "Enter") || su_str_eq(name, "Space")) { su_do_click(f, 0, 0, 0); } }
+    else if (k == K_CHECK || k == K_SWITCH || k == K_RADIO) { if (su_str_eq(name, "Space") || su_str_eq(name, "Enter")) { su_do_click(f, 0, 0, 0); } }
+    else if (k == K_SLIDER) {
+        let step = su_max(1, (w->vmax - w->vmin) / 20);
+        var nv = w->value;
+        if (su_str_eq(name, "Left") || su_str_eq(name, "Down")) { nv = nv - step; }
+        else if (su_str_eq(name, "Right") || su_str_eq(name, "Up")) { nv = nv + step; }
+        else if (su_str_eq(name, "Home")) { nv = w->vmin; } else if (su_str_eq(name, "End")) { nv = w->vmax; }
+        nv = su_clamp(nv, w->vmin, w->vmax);
+        if (nv != w->value) { w->value = nv; su_change(f); }
+    }
+    else if (k == K_TABS) {
+        let cnt = su_item_count(w->text);
+        if (su_str_eq(name, "Left") && w->sel > 0) { w->sel--; su_change(f); }
+        else if (su_str_eq(name, "Right") && w->sel < cnt - 1) { w->sel++; su_change(f); }
+    }
+    else if (k == K_SELECT) {
+        let cnt = su_item_count(w->text);
+        if (su_str_eq(name, "Enter") || su_str_eq(name, "Space")) { w->flags = w->flags ^ F_OPEN; }
+        else if (su_str_eq(name, "Down") && w->sel < cnt - 1) { w->sel++; su_change(f); }
+        else if (su_str_eq(name, "Up") && w->sel > 0) { w->sel--; su_change(f); }
+    }
+    su_dirty();
+}
+
+fn ev_resize(w: int, h: int) {
+    if (w < 80 || h < 60) { return; }
+    if (w == g_w && h == g_h) { return; }
+    g_w = w; g_h = h;
+    gfx_init(w, h);
+    g_dirty_layout = 1;
+    su_dirty();
+    if (g_on_resize != null) { let cb = g_on_resize; cb(w, h); }
+}
+
+// ------------------------------------------------------------------ frames
+
+/// layout -> SVG text -> parsed scene
+fn su_rebuild() {
+    if (g_dirty_layout != 0 || true) { su_layout(); }
+    su_build_order();
+    let sb = sb_new();
+    scene_build(sb);
+    if (g_scene_buf != null) { free(g_scene_buf); }
+    g_scene_buf = sb_take(sb);
+    let n = sb->len;
+    sb_free(sb);
+    svg_parse(g_scene_buf, n);
+    sc_bg_extra = g_bg_opacity * 29 + gfx_alpha * 31337 + su_win_radius() * 5 + g_frameless * 7;
+    g_need_build = 0;
+}
+
+fn su_clock_s() -> float {
+    if (g_clock_override >= 0) { return float(g_clock_override) / 1000.0; }
+    return float(ui_now()) / 1000.0;
+}
+
+/// settles every transition, rebuilds if needed and draws the whole window (headless use, screenshots, tests)
+fn ui_render_frame() {
+    su_tween_step(1000, true);
+    if (g_need_build != 0 || g_full_req != 0) { su_rebuild(); }
+    sc_time = su_clock_s();
+    if (gpu_on != 0) { glr_begin(); }
+    scene_draw();
+    su_finish_draw(0, 0, gfx_w, gfx_h);
+    if (gpu_on != 0) { glr_read_frame(); }           // the CPU framebuffer receives the GPU's picture (screenshots)
+    su_note_live();
+    g_anim_live = sc_anim_live;
+    g_need_draw = 0; g_full_req = 0; dm_on = 0;
+}
+
+/// post-processing of a drawn rectangle: rounded window corners for translucent windows
+fn su_finish_draw(x0: int, y0: int, x1: int, y1: int) {
+    if (gpu_on != 0) {
+        if (gfx_alpha != 0 && su_win_radius() > 0) {
+            clip_x0 = x0; clip_y0 = y0; clip_x1 = x1; clip_y1 = y1;
+            glr_round_window(su_win_radius());
+            clip_x0 = 0; clip_y0 = 0; clip_x1 = gfx_w; clip_y1 = gfx_h;
+        }
+        return;
+    }
+    if (gfx_alpha != 0 && su_win_radius() > 0) { gfx_round_mask(su_win_radius(), x0, y0, x1, y1); }
+}
+
+/// called by the window backend when the window system maximized / restored the window
+fn ev_window_state(maximized: int) {
+    if (g_maximized != maximized) { g_maximized = maximized; su_dirty(); be_apply_shape(); }
+}
+
+/// remembers where animations are running, so the next frame knows what to redraw
+fn su_note_live() {
+    lv_on = 0; lv_full = sc_live_full;
+    for (i in 0..sc_live_n) {
+        let w = &wp[sc_live[i]];
+        if (w->alive == 0) { lv_full = 1; continue; }
+        // generous margin: scale / bounce / shake / shadow overshoot
+        let m = w->kind == K_CARD || w->kind == K_MODAL || w->kind == K_ACCORD || w->kind == K_TOAST ? 40 : 24;
+        if (lv_on == 0) { lv_x0 = w->x - m; lv_y0 = w->y - m; lv_x1 = w->x + w->w + m; lv_y1 = w->y + w->h + m; lv_on = 1; }
+        else { lv_x0 = su_min(lv_x0, w->x - m); lv_y0 = su_min(lv_y0, w->y - m); lv_x1 = su_max(lv_x1, w->x + w->w + m); lv_y1 = su_max(lv_y1, w->y + w->h + m); }
+    }
+}
+
+fn ui_screenshot(path: *u8) -> bool {
+    su_dirty();
+    ui_render_frame();
+    return gfx_save_png(path);
+}
+
+/// writes the current window as a standalone animated SVG
+fn ui_export_svg(path: *u8) -> bool {
+    su_layout();
+    su_build_order();
+    let sb = sb_new();
+    scene_build(sb);
+    let ok = su_write_file(path, sb->p, sb->len);
+    sb_free(sb);
+    return ok;
+}
+
+fn ui_set_clock(ms: int) { g_clock_override = ms; g_need_draw = 1; }
+
+// test / automation helpers: the same entry points the window backends call
+fn ui_click_at(x: int, y: int) { ev_move(x, y); ev_down(x, y); ev_up(x, y); }
+fn ui_click(id: int) {
+    su_layout();
+    su_build_order();
+    ui_click_at(wp[id].x + wp[id].w / 2, wp[id].y + wp[id].h / 2);
+}
+fn ui_type(text: *u8) { ev_key("", text, 0); }
+fn ui_press(name: *u8) { ev_key(name, "", 0); }
+
+/// how the frame reaches the screen ("X11 MIT-SHM (zero copy)", "OpenGL (GPU) presenter", "GDI", ...)
+fn ui_present_path() -> *u8 { return be_present_name(); }
+/// the GPU driver string when a GPU presenter is active, otherwise null (rasterization itself is always on the CPU)
+fn ui_gpu_name() -> *u8 { return be_gpu_name(); }
+/// average milliseconds one frame (rebuild + draw + present) took recently
+fn ui_frame_ms() -> int { return g_frame_stats_n > 0 ? g_frame_stats_ms / g_frame_stats_n : 0; }
+
+/// opens the native window (and the GPU renderer when available) without running the loop: tests, documentation screenshots.
+/// Returns false when there is no display.
+fn ui_open() -> bool {
+    if (g_win_open != 0) { return true; }
+    if (!be_open(g_w, g_h, g_title)) { return false; }
+    g_win_open = 1;
+    gfx_init(g_w, g_h);                          // reallocate the framebuffer where the backend wants it (shared memory)
+    gpu_start(g_w, g_h);                         // OpenGL renderer when a hardware driver exists, else the CPU rasterizer
+    be_apply_shape();
+    if (g_win_opacity < 100) { be_set_opacity(g_win_opacity); }
+    su_dirty();
+    return true;
+}
+
+fn ui_close() {
+    if (g_win_open == 0) { return; }
+    gpu_stop();
+    be_close();
+    g_win_open = 0;
+}
+
+fn ui_run() {
+    if (g_headless != 0) {
+        ui_render_frame();
+        return;
+    }
+    if (!ui_open()) {
+        println("smoke_ui: could not open a window (no display?). Set SMOKE_UI_HEADLESS=1 to render without one.");
+        return;
+    }
+    g_started = 1;
+    let shot = su_getenv("SMOKE_UI_SHOT");            // render one settled frame to a PNG and exit (CI, documentation screenshots)
+    if (shot != null) {
+        ui_set_clock(4000);
+        ui_screenshot(shot);
+        ui_close();
+        return;
+    }
+    var last_frame = 0;
+    var last_tick = su_now_ms();
+    while (g_quit == 0) {
+        su_run_timers();
+        let now = su_now_ms();
+        let dt = su_clamp(now - last_tick, 1, 100);
+        last_tick = now;
+        g_tween_active = su_tween_step(dt, false) ? 1 : 0;
+
+        let urgent = g_full_req != 0 || g_need_draw != 0;
+        let pending = urgent || dm_on != 0 || g_need_build != 0 || lv_on != 0 || lv_full != 0 || g_tween_active != 0;
+        var wait = su_next_timer_ms();
+        if (pending) {
+            let since = now - last_frame;
+            if (urgent || since >= g_frame_ms - 1) {
+                let t0 = su_now_ms();
+                if (g_need_build != 0) { su_rebuild(); }
+                // the region to redraw: everything, or the damage plus where animations ran last frame
+                var full = g_full_req != 0 || g_need_draw != 0 || lv_full != 0 || !scene_bg_valid();
+                var x0 = 0; var y0 = 0; var x1 = gfx_w; var y1 = gfx_h;
+                if (!full) {
+                    var any = false;
+                    if (dm_on != 0) { x0 = dm_x0; y0 = dm_y0; x1 = dm_x1; y1 = dm_y1; any = true; }
+                    if (lv_on != 0) {
+                        if (any) { x0 = su_min(x0, lv_x0); y0 = su_min(y0, lv_y0); x1 = su_max(x1, lv_x1); y1 = su_max(y1, lv_y1); }
+                        else { x0 = lv_x0; y0 = lv_y0; x1 = lv_x1; y1 = lv_y1; any = true; }
+                    }
+                    if (!any) { full = true; }
+                }
+                sc_time = su_clock_s();
+                if (gpu_on != 0) { glr_begin(); }
+                if (full) { scene_draw(); x0 = 0; y0 = 0; x1 = gfx_w; y1 = gfx_h; }
+                else {
+                    scene_draw_clip(x0, y0, x1, y1);
+                    if (sc_bg_stale != 0) { scene_draw(); x0 = 0; y0 = 0; x1 = gfx_w; y1 = gfx_h; }
+                }
+                su_finish_draw(x0, y0, x1, y1);
+                be_present_rect(x0, y0, x1 - x0, y1 - y0);
+                su_note_live();
+                g_anim_live = sc_anim_live;
+                g_need_draw = 0; g_full_req = 0; dm_on = 0;
+                last_frame = su_now_ms();
+                g_frame_stats_ms = g_frame_stats_ms + (last_frame - t0); g_frame_stats_n++;
+                if (g_frame_stats_n >= 30) { g_frame_stats_ms = g_frame_stats_ms / 2; g_frame_stats_n = g_frame_stats_n / 2; }
+                wait = 0;
+            } else { wait = su_min(wait, su_max(1, g_frame_ms - since)); }
+        }
+        be_poll(wait);
+    }
+    ui_close();
+}

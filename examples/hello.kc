@@ -1,0 +1,14 @@
+// examples/hello.kc -- the smallest Smoke UI program.
+import "smoke_ui.kc";
+
+fn on_click(w: int) { ui_toast("Hello from KingCobra!", TONE_OK, 2500); }
+
+fn main() -> int {
+    ui_init("Hello", 420, 260);
+    ui_heading("Hello, Smoke UI");
+    ui_paragraph("Widgets become SVG, SVG becomes pixels, and everything animates.");
+    let b = ui_button_icon("Say hello", "zap");
+    ui_on_click(b, on_click);
+    ui_run();
+    return 0;
+}

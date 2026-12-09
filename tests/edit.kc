@@ -1,0 +1,79 @@
+import "../smoke_ui.kc";
+import "check.kc";
+
+fn key(name: *u8, text: *u8, mods: int) { ev_key(name, text, mods); }
+
+fn main() -> int {
+    g_headless = 1;
+    ui_init("edit", 400, 400);
+    let a = ui_input("one line");
+    let t = ui_textarea("area", 4);
+    ui_set_text(t, "alpha beta gamma\nsecond line here\nthird");
+    ui_render_frame();
+
+    // single line: typing, selection, word movement, clipboard
+    g_focus = a;
+    key("", "hello brave new world", 0);
+    check_eq(wp[a].caret, 21, "typing moves the caret");
+    key("Left", "", 3);                                         // ctrl+shift+left selects the last word
+    check(ed_has_sel(&wp[a]), "ctrl+shift+left selects a word");
+    key("c", "c", 2);
+    check(su_str_eq(ui_clipboard_text(), "world"), "ctrl+c copies the selection");
+    key("x", "x", 2);
+    check(su_str_eq(wp[a].text, "hello brave new "), "ctrl+x cuts it");
+    key("v", "v", 2);
+    check(su_str_eq(wp[a].text, "hello brave new world"), "ctrl+v pastes it back");
+    key("a", "a", 2);
+    key("", "X", 0);
+    check(su_str_eq(wp[a].text, "X"), "typing replaces a selection");
+    key("Backspace", "", 0);
+    check(su_str_eq(wp[a].text, ""), "backspace deletes");
+    ui_clipboard_set("line1\nline2");
+    key("v", "v", 2);
+    check(su_str_eq(wp[a].text, "line1 line2"), "a single-line input flattens pasted line breaks");
+    key("Home", "", 0); key("Right", "", 3); key("Right", "", 3);
+    key("Backspace", "", 2);
+    check(su_str_eq(wp[a].text, ""), "backspace removes the selection first");
+
+    // password: no selection, no copy
+    let p = ui_password("pw");
+    g_focus = p; key("", "secret", 0); key("a", "a", 2); ui_clipboard_set("keep");
+    key("c", "c", 2);
+    check(su_str_eq(ui_clipboard_text(), "keep"), "a password field cannot be copied");
+
+    // text area: lines, vertical movement, enter
+    g_focus = t;
+    wp[t].caret = 0; wp[t].sela = 0;
+    ui_render_frame();
+    key("Down", "", 0);
+    check_eq(wp[t].caret, 17, "down moves to the next line, same column");
+    key("End", "", 0);
+    check_eq(wp[t].caret, 17 + 16, "end goes to the end of the line");
+    key("Enter", "", 0);
+    check(wp[t].text[17 + 16] == 10, "enter inserts a line break in a text area");
+    key("Up", "", 1);
+    check(ed_has_sel(&wp[t]), "shift+up selects");
+    key("Down", "", 0); key("Down", "", 0); key("Down", "", 0);
+    check_eq(wp[t].caret, strlen(wp[t].text), "down on the last line goes to the end");
+    ed_layout(&wp[t]); check_eq(ed_nl, 4, "line count");
+    ui_set_text(t, "");
+    for (i in 0..30) { key("Enter", "", 0); }
+    check(wp[t].ed_sc > 0, "the text area scrolls to keep the caret visible");
+
+    // mouse: click places the caret, double click selects a word
+    ui_set_text(a, "one two three"); wp[a].caret = 0; wp[a].sela = 0;
+    ui_render_frame();
+    let wx = wp[a].x + 12 + text_width("one two", 14, false) - 6;
+    ev_down(wx, wp[a].y + 10); ev_up(wx, wp[a].y + 10);
+    ev_down(wx, wp[a].y + 10);
+    check(ed_has_sel(&wp[a]), "double click selects a word");
+    var sa = 0; var sb = 0; ed_range(&wp[a], &sa, &sb);
+    check(sa == 4 && sb == 7, "the selected word is 'two'");
+    ev_up(wx, wp[a].y + 10);
+    ev_down(wp[a].x + 14, wp[a].y + 10);
+    ev_move(wp[a].x + 12 + text_width("one two", 14, false), wp[a].y + 10);
+    ev_up(wp[a].x + 12 + text_width("one two", 14, false), wp[a].y + 10);
+    check(ed_has_sel(&wp[a]), "dragging selects");
+    if (t_fail == 0) { printf("edit: %d checks passed\n", t_n); }
+    return t_done();
+}

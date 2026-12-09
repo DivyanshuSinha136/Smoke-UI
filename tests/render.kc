@@ -1,0 +1,63 @@
+import "../smoke_ui.kc";
+import "check.kc";
+
+fn main() -> int {
+    // every icon draws something (a blank icon would mean a broken path)
+    ui_init("render", 200, 200);
+    var blank = 0;
+    for (i in 0..ICON_COUNT) {
+        gfx_clear(0);
+        let s = sb_new();
+        sb_put(s, "<svg><g class=\"t-tx\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"scale(4)\">");
+        icon_markup(s, icon_name(i));
+        sb_put(s, "</g></svg>");
+        let buf = sb_take(s); let n = s->len; sb_free(s);
+        svg_parse(buf, n); sc_time = 0.0; scene_draw();
+        var lit = 0;
+        for (k in 0..40000) { if ((gfx_px[k] as int) != 0) { lit++; } }
+        if (lit < 40) { blank++; printf("blank icon: %s\n", icon_name(i)); }
+        free(buf);
+    }
+    check_eq(blank, 0, "all icons draw");
+
+    // one of each widget: the generated document parses and every widget kind shows up on screen
+    ui_init("render2", 900, 900);
+    ui_label("label"); ui_heading("heading"); ui_caption("caption"); ui_mono("mono text"); ui_overline("overline");
+    ui_paragraph("A paragraph that is long enough to wrap onto more than one line when the window is narrow enough for it.");
+    ui_button("button"); ui_icon_button("heart"); ui_checkbox("check", true); ui_radio("radio", 1, true); ui_switch("switch", true);
+    ui_slider(0, 10, 5); ui_progress(40); ui_progress(-1); ui_ring(70, 64); ui_spinner(24);
+    ui_input("input"); ui_password("password"); ui_tabs("a|b|c", 1); ui_select("x|y", 0); ui_badge("badge", TONE_OK); ui_chip("chip"); ui_avatar("AB", 36);
+    ui_svg("<circle cx='10' cy='10' r='8' fill='#fff'/>", 20, 20);
+    let bars = ui_bars(300, 120); var bv: int[4] = [3, 7, 5, 9]; ui_chart_data(bars, &bv[0], 4); ui_chart_labels(bars, "a|b|c|d");
+    let ln = ui_lines(300, 120); ui_chart_data(ln, &bv[0], 4);
+    let dn = ui_donut(120); ui_chart_data(dn, &bv[0], 4);
+    ui_accordion("acc", true); ui_label("in"); ui_end();
+    ui_toast("toast", TONE_INFO, 60000);
+    let md = ui_modal("modal"); ui_label("body"); ui_end(); ui_show(md);
+    g_need_build = 1; ui_set_clock(4000); ui_render_frame();
+    check(nn > 150, "scene has many nodes");
+    check(g_scene_buf != null && su_starts(g_scene_buf, "<svg"), "scene markup");
+    var lit = 0;
+    for (k in 0..(gfx_w * gfx_h)) { if (((gfx_px[k] as int) & 0xFFFFFF) != th.bg) { lit++; } }
+    check(lit > 20000, "the frame is not empty");
+    // markup never contains raw '&' text that is not an entity: re-escaping is consistent
+    ui_init("esc", 300, 120);
+    ui_label("Tom & Jerry <3 \"quotes\" 'single'");
+    g_need_build = 1; ui_set_clock(4000); ui_render_frame();
+    var found = false;
+    for (i in 0..nn) { if (nodes[i].tag == TG_TEXT && nodes[i].text != null && su_str_eq(nodes[i].text, "Tom & Jerry <3 \"quotes\" 'single'")) { found = true; } }
+    check(found, "text survives escaping and parsing unchanged");
+    // screenshots and standalone export
+    check(ui_screenshot("/tmp/smoke_ui_test.png"), "png written");
+    var n = 0; let png = su_read_file("/tmp/smoke_ui_test.png", &n);
+    check(png != null && n > 1000 && png[1] == 'P', "png file");
+    check(ui_export_svg("/tmp/smoke_ui_export.svg"), "svg written");
+    let sv = su_read_file("/tmp/smoke_ui_export.svg", &n);
+    check(sv != null && n > 500, "svg file");
+    // 1x1 window sizes are rejected, big ones fine
+    ev_resize(10, 10); check(g_w >= 80, "tiny sizes ignored");
+    ev_resize(800, 600); check_eq(g_w, 800, "resize");
+    ui_render_frame(); check_eq(gfx_w, 800, "framebuffer follows the window");
+    if (t_fail == 0) { printf("render: %d checks passed\n", t_n); }
+    return t_done();
+}

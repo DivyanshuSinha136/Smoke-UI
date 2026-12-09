@@ -1,0 +1,101 @@
+// core/theme.kc -- design tokens and the generated stylesheet.
+// Widgets never write colours into the markup; they use classes (.f-ac, .s-bd ...) that read CSS variables,
+// so switching theme sends one small patch and every colour cross-fades.
+
+const THEME_SMOKE = 0;      // warm charcoal + ember (default)
+const THEME_ASH = 1;        // warm light
+const THEME_MIDNIGHT = 2;   // blue-black + periwinkle
+const THEME_EMBER = 3;      // deep red-black + fire
+const THEME_COUNT = 4;
+
+struct Theme {
+    id: int, dark: int,
+    bg: int, s1: int, s2: int, bd: int, tx: int, mu: int,
+    ac: int, ac2: int, dg: int, ok: int, wn: int, inf: int,
+    radius: int, font: int
+}
+
+var th: Theme;
+
+fn theme_set(id: int) {
+    th.id = id;
+    th.radius = 10;
+    th.font = 14;
+    if (id == THEME_ASH) {
+        th.dark = 0;
+        th.bg = 0xf2eee8; th.s1 = 0xffffff; th.s2 = 0xebe6de; th.bd = 0xd8d0c4; th.tx = 0x211d19; th.mu = 0x7a7167;
+        th.ac = 0xd9531e; th.ac2 = 0xe08a3c; th.dg = 0xcf3b32; th.ok = 0x2f9a4f; th.wn = 0xc98a10; th.inf = 0x2b74c9;
+    } else if (id == THEME_MIDNIGHT) {
+        th.dark = 1;
+        th.bg = 0x0b1020; th.s1 = 0x131a2e; th.s2 = 0x1c2542; th.bd = 0x2b3659; th.tx = 0xe6ebff; th.mu = 0x8b96ba;
+        th.ac = 0x6c8cff; th.ac2 = 0x9d7bff; th.dg = 0xff6b7d; th.ok = 0x4cd09a; th.wn = 0xf0b84a; th.inf = 0x58b8ff;
+    } else if (id == THEME_EMBER) {
+        th.dark = 1;
+        th.bg = 0x120808; th.s1 = 0x1e0f0d; th.s2 = 0x2b1512; th.bd = 0x4c2621; th.tx = 0xffe9e1; th.mu = 0xb98f85;
+        th.ac = 0xff5a36; th.ac2 = 0xffa23a; th.dg = 0xff3d5a; th.ok = 0x7ccf6b; th.wn = 0xffc23d; th.inf = 0x6bb4f2;
+    } else {
+        th.id = THEME_SMOKE;
+        th.dark = 1;
+        th.bg = 0x0e0d0c; th.s1 = 0x1a1816; th.s2 = 0x26231f; th.bd = 0x3a352e; th.tx = 0xece6dc; th.mu = 0x9a9084;
+        th.ac = 0xff7a3d; th.ac2 = 0xf2b36b; th.dg = 0xe5534b; th.ok = 0x6bbf7a; th.wn = 0xe3b341; th.inf = 0x6aa7e8;
+    }
+}
+
+fn theme_name(id: int) -> *u8 {
+    if (id == THEME_ASH) { return "ash"; }
+    if (id == THEME_MIDNIGHT) { return "midnight"; }
+    if (id == THEME_EMBER) { return "ember"; }
+    return "smoke";
+}
+
+fn su_var(s: *Sb, name: *u8, c: int) {
+    sb_put(s, "--"); sb_put(s, name); sb_ch(s, ':'); sb_color(s, c); sb_ch(s, ';');
+}
+
+/// ":root{--bg:#...;...}"  (this string alone is what a theme switch patches)
+fn theme_vars(s: *Sb) {
+    sb_put(s, ":root{");
+    su_var(s, "bg", th.bg); su_var(s, "s1", th.s1); su_var(s, "s2", th.s2); su_var(s, "bd", th.bd);
+    su_var(s, "tx", th.tx); su_var(s, "mu", th.mu); su_var(s, "ac", th.ac); su_var(s, "ac2", th.ac2);
+    su_var(s, "dg", th.dg); su_var(s, "ok", th.ok); su_var(s, "wn", th.wn); su_var(s, "inf", th.inf);
+    su_var(s, "onac", col_on(th.ac));
+    sb_put(s, "--dark:"); sb_int(s, th.dark); sb_put(s, ";}");
+}
+
+fn su_tok(s: *Sb, name: *u8) {
+    sb_put(s, ".f-"); sb_put(s, name); sb_put(s, "{fill:var(--"); sb_put(s, name); sb_put(s, ")}");
+    sb_put(s, ".s-"); sb_put(s, name); sb_put(s, "{stroke:var(--"); sb_put(s, name); sb_put(s, ")}");
+    sb_put(s, ".t-"); sb_put(s, name); sb_put(s, "{color:var(--"); sb_put(s, name); sb_put(s, ")}");
+}
+
+/// the static stylesheet (token classes, interaction states, transitions, ambient keyframes)
+fn theme_css(s: *Sb) {
+    su_tok(s, "bg"); su_tok(s, "s1"); su_tok(s, "s2"); su_tok(s, "bd"); su_tok(s, "tx"); su_tok(s, "mu");
+    su_tok(s, "ac"); su_tok(s, "ac2"); su_tok(s, "dg"); su_tok(s, "ok"); su_tok(s, "wn"); su_tok(s, "inf");
+    su_tok(s, "onac");
+    sb_put(s, ".f-none{fill:none}.s-none{stroke:none}");
+    sb_put(s, "svg{font-family:Inter,'Segoe UI Variable','Segoe UI',system-ui,-apple-system,Roboto,'Helvetica Neue',Arial,sans-serif;");
+    sb_put(s, "-webkit-user-select:none;user-select:none;cursor:default;text-rendering:optimizeLegibility}");
+    sb_put(s, ".mono{font-family:'JetBrains Mono','Cascadia Code','SF Mono',Consolas,'Liberation Mono',monospace}");
+    sb_put(s, "text{pointer-events:none}.w{outline:none}.nopt{pointer-events:none}");
+    // smooth colour changes (theme switch, hover, toggle)
+    sb_put(s, ".bg,.fx,.knob,.track,.fill,.ring,.bar,.mark,.ln{transition:fill .18s ease,stroke .18s ease,opacity .18s ease,");
+    sb_put(s, "transform .26s cubic-bezier(.3,1.4,.5,1),width .3s cubic-bezier(.2,.8,.2,1),stroke-dashoffset .4s ease,filter .18s ease}");
+    sb_put(s, ".knob{transition:transform .24s cubic-bezier(.3,1.5,.5,1),fill .18s}");
+    // interaction states
+    sb_put(s, ".hv{cursor:pointer}.hv:hover .bg{filter:brightness(1.14)}.hv:active .bg{filter:brightness(.92)}");
+    sb_put(s, ".hv:hover .lift{transform:translateY(-1px)}.hv:active .lift{transform:translateY(0)}");
+    sb_put(s, ".hv.dis,.dis{cursor:not-allowed;opacity:.42}.dis .bg{filter:none!important}");
+    sb_put(s, ".hv:hover .sub{opacity:1}.sub{opacity:.0}");
+    sb_put(s, ".ghost:hover .bg{fill:var(--s2)}.ghost:active .bg{fill:var(--bd)}");
+    sb_put(s, ".row:hover .bg{fill:var(--s2)}");
+    sb_put(s, ".ic:hover .bg{fill:var(--s2)}");
+    sb_put(s, ".w:focus-visible .focus,.w.fc .focus{opacity:1}.focus{opacity:0;pointer-events:none}");
+    sb_put(s, ".txt-in{cursor:text}.tab .tt{transition:fill .15s}.tab:hover .tt{fill:var(--tx)}");
+    sb_put(s, ".dragging,.dragging *{cursor:grabbing!important}");
+    sb_put(s, ".tip{opacity:0;pointer-events:none;transition:opacity .15s ease .35s}.hv:hover .tip{opacity:1}");
+    sb_put(s, "@keyframes su-spin{to{transform:rotate(360deg)}}");
+    sb_put(s, "@keyframes su-blink{0%,49%{opacity:1}50%,100%{opacity:0}}");
+    sb_put(s, "@keyframes su-ripple{from{transform:scale(0);opacity:.35}to{transform:scale(1);opacity:0}}");
+    sb_put(s, ".ripple{transform-box:fill-box;transform-origin:center;animation:su-ripple .55s ease-out forwards;pointer-events:none}");
+}
