@@ -30,7 +30,7 @@ No browser. No web server. No C libraries. No `std.*` modules.
 
 | | |
 |---|---|
-| **Package** | `smoke_ui` &nbsp;·&nbsp; version **1.3.0** &nbsp;·&nbsp; requires **kcs 2.7** |
+| **Package** | `smoke_ui` &nbsp;·&nbsp; version **1.3.0** &nbsp;·&nbsp; requires **kcs 2.6.0** |
 | **Engine** | SVG + SMIL scene graph driven from KingCobra (`.kc`) |
 | **Rendering** | OpenGL 3.3 / ES 3.0 GPU renderer, automatic CPU fallback |
 | **Platforms** | Linux (X11, Wayland via XWayland) · Windows (Win32) · headless anywhere |
@@ -86,7 +86,7 @@ kcs install github.com/DivyanshuSinha136/smoke_ui@1.3.0   # from GitHub
 ```
 
 > [!NOTE]
-> Smoke UI 1.3 needs **kcs 2.7** (dynamically linked executables). On Linux you also need an X server (`DISPLAY`); Wayland desktops work through XWayland. Headless mode needs nothing.
+> Smoke UI 1.3 needs **kcs 2.6.0** (dynamically linked executables). On Linux you also need an X server (`DISPLAY`); Wayland desktops work through XWayland. Headless mode needs nothing.
 
 <img src="docs/assets/h-quickstart.svg" width="100%" alt="Quick start">
 
@@ -203,7 +203,7 @@ Dragging the bar moves the window, a double click maximizes or restores, the edg
 
 If the machine has a **hardware OpenGL 3.3** (or OpenGL ES 3.0) driver, the whole scene is drawn by the GPU: paths by stencil-then-cover, rounded rectangles and shadows from signed-distance fields, gradients and hover tints in the fragment shader, 8x multisampled anti-aliasing, presented through EGL (Linux) or WGL (Windows).
 
-There is **no C anywhere**. kcs 2.7 links the program dynamically, `dlopen`s `libEGL` at run time, and every OpenGL function is called through a function pointer. If libEGL, a driver, OpenGL 3.3 or a hardware renderer is missing, or the self-test fails, or the context is lost, Smoke UI keeps the **CPU rasterizer** (MIT-SHM on Linux, GL texture / GDI on Windows).
+There is **no C anywhere**. kcs 2.6.0 links the program dynamically, `dlopen`s `libEGL` at run time, and every OpenGL function is called through a function pointer. If libEGL, a driver, OpenGL 3.3 or a hardware renderer is missing, or the self-test fails, or the context is lost, Smoke UI keeps the **CPU rasterizer** (MIT-SHM on Linux, GL texture / GDI on Windows).
 
 | Control | Effect |
 |---|---|

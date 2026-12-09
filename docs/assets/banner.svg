@@ -35,6 +35,6 @@
 <g font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14" font-weight="700">
 <g transform="translate(72 258)"><rect width="84" height="30" rx="15" fill="#2a211b" stroke="#ff6a2b" stroke-opacity=".6"/><text x="42" y="20" text-anchor="middle" fill="#ffb067">v1.3.0</text></g>
 <g transform="translate(166 258)"><rect width="84" height="30" rx="15" fill="#2a211b" stroke="#4a3d33"/><text x="42" y="20" text-anchor="middle" fill="#ece4dc">MIT</text></g>
-<g transform="translate(260 258)"><rect width="150" height="30" rx="15" fill="#2a211b" stroke="#4a3d33"/><text x="75" y="20" text-anchor="middle" fill="#ece4dc">kcs 2.7 required</text></g>
+<g transform="translate(260 258)"><rect width="172" height="30" rx="15" fill="#2a211b" stroke="#4a3d33"/><text x="86" y="20" text-anchor="middle" fill="#ece4dc">kcs 2.6.0 required</text></g>
 </g>
 </svg>
