@@ -262,18 +262,7 @@ Test programs cover core, rasterizer, SVG engine, layout, widgets, rendering, wi
 
 <img src="docs/assets/divider.svg" width="100%" alt="">
 
-<img src="docs/assets/h-platforms.svg" width="100%" alt="Platform status">
 
-> [!IMPORTANT]
-> Please read this before shipping. Verification differs per platform.
-
-| Platform | Status |
-|---|---|
-| **Linux / X11** | Developed and tested: real windows under Xvfb with real mouse and keyboard input via XTEST (clicks, typing, Enter, sliders, the to-do app), live animations, and the frameless controls (drag, double-click maximize, edge resize, buttons, SHAPE-cut corners) on a bare X server. Compositor translucency, window-manager messages (`_NET_WM_MOVERESIZE`, `_NET_WM_STATE`), mouse-wheel scrolling, window resizing and `_NET_WM_ICON` are implemented and unit-tested but not exercised against a real WM or compositor. |
-| **Windows / Win32** | `app/win32.kc` compiles for `--target=windows` and follows the Win32 documentation, but **has not been run on a real Windows machine yet**. Renderer, layout, widgets and tests are platform independent. Windows GPU rendering is compile-checked only. Reports and fixes welcome. |
-| **Headless** | Works everywhere kcs runs. |
-
-See [docs/PLATFORMS.md](docs/PLATFORMS.md).
 
 <img src="docs/assets/h-limits.svg" width="100%" alt="Known limits">
 
